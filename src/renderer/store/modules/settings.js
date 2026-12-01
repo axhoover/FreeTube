@@ -673,6 +673,9 @@ const customActions = {
             console.error('subscription-cache: invalid sync event received')
         }
       })
+
+      // All listeners are in place, so changes from the startup cloud sync will show up
+      window.ftElectron.cloudSyncRendererReady()
     }
   }
 }

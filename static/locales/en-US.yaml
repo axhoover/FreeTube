@@ -658,6 +658,52 @@ Settings:
     Non-transferable setting key: 'Non-transferable setting key: {key}'
     How do I import my subscriptions?: How do I import my subscriptions?
     Manage Subscriptions: Manage Subscriptions
+  Cloud Sync Settings:
+    Cloud Sync Settings: Cloud Sync
+    Description: Keep settings, watch history, playlists and profiles in sync between computers using a WebDAV server such as Nextcloud. Changes from both computers are merged, not overwritten.
+    Enable Cloud Sync: Enable Cloud Sync
+    Server URL: WebDAV Server URL
+    Server URL Hint: 'For Nextcloud: https://your-server/remote.php/dav/files/USERNAME/ (use an app password)'
+    Username: Username
+    Password: Password
+    Password (saved): Password (saved, type to change)
+    Remote Folder: Remote Folder
+    Remote Folder Hint: Folder on the server for FreeTube's data. Give each app its own folder, e.g. AppSync/freetube.
+    Sync Interval (minutes): Sync Interval (minutes)
+    Encryption Passphrase (optional): Encryption Passphrase (optional)
+    Encryption Passphrase (saved): Encryption Passphrase (saved, type to change)
+    Encryption Hint: With a passphrase, data is encrypted before it leaves this computer. Use the same passphrase on every computer. It can't be recovered if you lose it.
+    Device Name: Device Name
+    Secrets Not Encrypted Warning: Your system keychain isn't available, so the password and passphrase are stored unencrypted in FreeTube's data folder.
+    What to Sync: What to Sync
+    Collections:
+      Settings: Settings
+      Profiles and Subscriptions: Profiles and Subscriptions
+      Playlists: Playlists
+      Watch History: Watch History
+      Search History: Search History
+    Save: Save
+    Test Connection: Test Connection
+    Sync Now: Sync Now
+    Remove Passphrase: Remove Passphrase
+    Saved: Cloud sync settings saved
+    Save Failed: 'Could not save: {error}'
+    Sync Enabled: Cloud sync turned on
+    Sync Disabled: Cloud sync turned off
+    Passphrase Removed: Encryption passphrase removed
+    Status:
+      Off: Cloud sync is off
+      Not Synced Yet: Not synced yet
+      Syncing: Syncing…
+      Last Synced: 'Last synced {time}'
+      Partially Synced: 'Last synced {time}, with errors'
+      Failed: 'Sync failed at {time}'
+    Test:
+      Connected, New Folder: Connected. The remote folder will be created on the first sync.
+      Connected, Existing Data: Connected. The remote folder already has FreeTube data, which will be merged with this computer's.
+      Connected, Encrypted Data: Connected. The remote folder has encrypted FreeTube data; enter the same passphrase as on your other computer.
+      Connected, Other App: 'Connected, but the remote folder belongs to another app ({app}). Choose a different folder.'
+      Failed: 'Connection failed: {error}'
   Proxy Settings:
     Proxy Settings: Proxy
     Proxy Warning: FreeTube doesn't have a built-in proxy but can connect to an external proxy, such as one running on your machine like Tor or an external proxy such-as a SOCKS5 proxy provided by some VPNs. If enabled, make sure your proxy/Tor is configured properly, or FreeTube won't be able to fetch any data.

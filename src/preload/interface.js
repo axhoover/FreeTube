@@ -21,6 +21,7 @@ document.addEventListener('DOMContentLoaded', () => {
 }, { once: true })
 
 let currentUpdateSearchInputTextListener
+let currentCloudSyncStatusListener
 
 export default {
   /**
@@ -334,5 +335,71 @@ export default {
     ipcRenderer.on(IpcChannels.SYNC_SUBSCRIPTION_CACHE, (_, { event, data }) => {
       handler(event, data)
     })
-  }
+  },
+
+  // Cloud sync
+
+  /**
+   * @returns {Promise<import('../main/cloudSync/service').PublicConfig>}
+   */
+  cloudSyncGetConfig: () => {
+    return ipcRenderer.invoke(IpcChannels.CLOUD_SYNC_GET_CONFIG)
+  },
+
+  /**
+   * @param {object} update `password`/`passphrase`: omit to keep, '' to remove
+   * @returns {Promise<import('../main/cloudSync/service').PublicConfig>}
+   */
+  cloudSyncSetConfig: (update) => {
+    return ipcRenderer.invoke(IpcChannels.CLOUD_SYNC_SET_CONFIG, update)
+  },
+
+  /**
+   * @returns {Promise<import('../main/cloudSync/service').SyncStatus>}
+   */
+  cloudSyncGetStatus: () => {
+    return ipcRenderer.invoke(IpcChannels.CLOUD_SYNC_GET_STATUS)
+  },
+
+  /**
+   * @returns {Promise<void>}
+   */
+  cloudSyncNow: () => {
+    return ipcRenderer.invoke(IpcChannels.CLOUD_SYNC_NOW)
+  },
+
+  /**
+   * @param {{ serverUrl: string, username: string, password?: string, remoteFolder: string }} candidate
+   * @returns {Promise<{ folderExists: boolean, encrypted: boolean, appId: string | null }>}
+   */
+  cloudSyncTest: (candidate) => {
+    return ipcRenderer.invoke(IpcChannels.CLOUD_SYNC_TEST, candidate)
+  },
+
+  /**
+   * Tells the main process this window is listening for data changes,
+   * so the startup sync can begin.
+   */
+  cloudSyncRendererReady: () => {
+    ipcRenderer.send(IpcChannels.CLOUD_SYNC_RENDERER_READY)
+  },
+
+  /**
+   * Pass `null` to clear the handler
+   * @param {((status: import('../main/cloudSync/service').SyncStatus) => void) | null} handler
+   */
+  handleCloudSyncStatus: (handler) => {
+    if (currentCloudSyncStatusListener) {
+      ipcRenderer.off(IpcChannels.CLOUD_SYNC_STATUS, currentCloudSyncStatusListener)
+      currentCloudSyncStatusListener = undefined
+    }
+
+    if (handler) {
+      currentCloudSyncStatusListener = (_, status) => {
+        handler(status)
+      }
+
+      ipcRenderer.on(IpcChannels.CLOUD_SYNC_STATUS, currentCloudSyncStatusListener)
+    }
+  },
 }

@@ -50,7 +50,15 @@ const IpcChannels = {
   WRITE_TO_DEFAULT_FOLDER: 'write-to-default-folder',
 
   OPEN_IN_EXTERNAL_PLAYER: 'open-in-external-player',
-  OPEN_IN_EXTERNAL_PLAYER_RESULT: 'open-in-external-player-result'
+  OPEN_IN_EXTERNAL_PLAYER_RESULT: 'open-in-external-player-result',
+
+  CLOUD_SYNC_GET_CONFIG: 'cloud-sync-get-config',
+  CLOUD_SYNC_SET_CONFIG: 'cloud-sync-set-config',
+  CLOUD_SYNC_GET_STATUS: 'cloud-sync-get-status',
+  CLOUD_SYNC_NOW: 'cloud-sync-now',
+  CLOUD_SYNC_TEST: 'cloud-sync-test',
+  CLOUD_SYNC_STATUS: 'cloud-sync-status',
+  CLOUD_SYNC_RENDERER_READY: 'cloud-sync-renderer-ready',
 }
 
 const DBActions = {
