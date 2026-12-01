@@ -191,7 +191,11 @@ export function createFreeTubeCollections({ db, onApplied, enabled }) {
         await onApplied('playlists', changes)
       },
 
-      mergeItem: (base, local, remote, { firstSync }) => mergeRecords(base, local, remote, winnerByTimestamp(local, remote, 'lastUpdatedAt', firstSync), {
+      // On a device's first sync, the server's name, description etc. win: a fresh
+      // install creates its default playlists (Favorites, Watch Later) with
+      // lastUpdatedAt = now, which would otherwise beat the existing, edited ones.
+      // Videos are merged either way, so none are lost.
+      mergeItem: (base, local, remote, { firstSync }) => mergeRecords(base, local, remote, firstSync ? 'remote' : winnerByTimestamp(local, remote, 'lastUpdatedAt', false), {
         videos: keyedListMerger({
           keyOf: video => video?.playlistItemId ?? video?.videoId,
           // The same video added on both devices before they synced: keep one copy

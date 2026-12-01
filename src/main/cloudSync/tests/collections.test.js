@@ -210,6 +210,82 @@ describe('FreeTube collections', () => {
     assert.equal(results.every(result => !result.uploaded && result.upserted === 0 && result.deleted === 0), true)
   })
 
+  it('a fresh install joining an existing setup adopts the server data and changes nothing on it', async () => {
+    const mac = createInstall('mac', server, stateDir, remotePath)
+    const win = createInstall('windows', server, stateDir, remotePath)
+
+    // ----- Mac: the existing setup -----
+    await mac.db.settings.insertAsync([
+      { _id: 'baseTheme', value: 'dark' },
+      { _id: 'quickBookmarkTargetPlaylistId', value: 'ft-playlist--mac' },
+      { _id: 'defaultProfile', value: 'ft-profile-music' },
+    ])
+    await mac.db.history.insertAsync([historyRecord('v1', 1000, 10), historyRecord('v2', 2000, 20)])
+    await mac.db.playlists.insertAsync([
+      { _id: 'favorites', playlistName: 'My Faves', protected: false, description: 'edited on the mac', videos: [video('A', 'pa', 100)], createdAt: 50, lastUpdatedAt: 100 },
+      { _id: 'watchLater', playlistName: 'Watch Later', protected: false, description: 'Videos to watch later', videos: [video('W', 'pw', 100)], createdAt: 50, lastUpdatedAt: 100 },
+      { _id: 'ft-playlist--mac', playlistName: 'Mac list', protected: false, description: '', videos: [video('M', 'pm', 100)], createdAt: 60, lastUpdatedAt: 100 },
+    ])
+    await mac.db.profiles.insertAsync([
+      { _id: 'allChannels', name: 'Alle Kanäle', bgColor: '#111111', textColor: '#eeeeee', subscriptions: [{ id: 'c1', name: 'One', thumbnail: '' }, { id: 'c2', name: 'Two', thumbnail: '' }] },
+      { _id: 'ft-profile-music', name: 'Music', bgColor: '#222222', textColor: '#dddddd', subscriptions: [{ id: 'c2', name: 'Two', thumbnail: '' }] },
+    ])
+    await mac.sync()
+
+    const snapshot = async (install) => ({
+      settings: await install.db.settings.findAsync({}),
+      history: (await install.db.history.findAsync({})).map(({ _id, ...rest }) => rest),
+      playlists: await install.db.playlists.findAsync({}),
+      profiles: await install.db.profiles.findAsync({}),
+    })
+    const sortById = list => [...list].sort((a, b) => String(a._id ?? a.videoId).localeCompare(String(b._id ?? b.videoId)))
+    const normalized = async (install) => Object.fromEntries(Object.entries(await snapshot(install)).map(([name, list]) => [name, sortById(list)]))
+
+    const macBefore = await normalized(mac)
+    const serverBefore = server.real ? null : structuredClone(Object.fromEntries([...server.files].map(([path, file]) => [path, file.body.toString('utf8')])))
+
+    // ----- Windows: freshly installed, as FreeTube creates it on first start -----
+    const now = Date.now()
+    await win.db.settings.insertAsync([{ _id: 'quickBookmarkTargetPlaylistId', value: 'favorites' }])
+    await win.db.playlists.insertAsync([
+      { _id: 'favorites', playlistName: 'Favorites', protected: false, description: 'Your favorite videos', videos: [], createdAt: now, lastUpdatedAt: now },
+      { _id: 'watchLater', playlistName: 'Watch Later', protected: false, description: 'Videos to watch later', videos: [], createdAt: now, lastUpdatedAt: now },
+    ])
+    await win.db.profiles.insertAsync([
+      { _id: 'allChannels', name: 'All Channels', bgColor: '#000000', textColor: '#FFFFFF', subscriptions: [] },
+    ])
+
+    const results = await win.sync()
+
+    // The server copy is not touched, except for the default playlists' timestamps
+    for (const result of results) {
+      if (result.name === 'playlists') {
+        assert.equal(result.uploaded, true) // lastUpdatedAt: max(mac, now)
+      } else {
+        assert.equal(result.uploaded, false, `${result.name} should not have been uploaded`)
+      }
+    }
+    if (!server.real) {
+      for (const [path, body] of Object.entries(serverBefore)) {
+        if (!path.endsWith('/playlists.json')) {
+          assert.equal(server.files.get(path).body.toString('utf8'), body, `${path} changed`)
+        }
+      }
+    }
+
+    // Windows now has exactly the Mac's data (apart from those timestamps)
+    const withoutPlaylistTimes = data => ({
+      ...data,
+      playlists: data.playlists.map(({ lastUpdatedAt, createdAt, ...rest }) => rest),
+    })
+    assert.deepEqual(withoutPlaylistTimes(await normalized(win)), withoutPlaylistTimes(macBefore))
+
+    // And the Mac gets nothing back but the timestamps
+    await mac.sync()
+    assert.deepEqual(withoutPlaylistTimes(await normalized(mac)), withoutPlaylistTimes(macBefore))
+    assert.equal((await mac.playlist('favorites')).createdAt, 50)
+  })
+
   it('reports applied changes so open windows can be updated', async () => {
     const mac = createInstall('mac', server, stateDir, remotePath)
     const win = createInstall('windows', server, stateDir, remotePath)

@@ -53,7 +53,7 @@ Changes from the other computer appear in open windows without a restart.
 | --- | --- |
 | Settings | The computer that syncs later wins (on its very first sync, the server wins). Device-specific settings (window size, UI scale, proxy, external player, screenshot folder, backend) are never synced. |
 | Watch history | Per video; the most recent viewing wins (progress, last playlist). Deleting a video or clearing history syncs. |
-| Playlists | Per playlist and per video in it: additions and removals from both computers are kept. The same video added on both before syncing appears once. |
+| Playlists | Per playlist and per video in it: additions and removals from both computers are kept. The same video added on both before syncing appears once. A playlist's name and description follow the most recent edit (on a computer's first sync, the server's). |
 | Profiles | Per profile; subscriptions merged channel by channel. |
 | Search history | Off by default. Per search; most recent wins. |
 
@@ -61,6 +61,20 @@ The subscription video cache is not synced (it's rebuilt from YouTube).
 
 If one computer deletes something while the other edits it, the edited
 version is kept.
+
+## Adding a freshly installed computer
+
+A computer's first sync never deletes anything and never overrides the
+server: for settings, playlist names/descriptions and profiles, the server's
+values win; history, playlist videos and subscriptions are combined. So a
+fresh install's defaults can't replace your data.
+
+If you reinstall, delete FreeTube's whole data folder
+(`%APPDATA%\FreeTube` on Windows, `~/Library/Application Support/FreeTube`
+on macOS), not just the `.db` files. The `cloud-sync` folder inside it
+remembers what that computer last synced; if it survives while the `.db`
+files are emptied, the next sync treats the missing items as deleted on
+purpose and removes them from the server too.
 
 ## Resetting
 
