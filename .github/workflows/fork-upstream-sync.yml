@@ -1,0 +1,271 @@
+# Fork-specific: merges each new upstream FreeTube release into this fork's stable branch.
+# See FORK.md for the required UPSTREAM_SYNC_TOKEN secret and how conflicts are reported.
+#
+# Flow:
+#   1. merge:    merge the latest upstream release tag into a new upstream-sync/<tag> branch and open a pull request.
+#                On conflicts, the merge is committed with conflict markers, the pull request is opened as a draft
+#                listing the conflicted files, and the run fails so that GitHub sends a notification.
+#   2. verify:   lint, package and test the merge result, without access to any secrets.
+#   3. finalize: fast-forward stable to the merge (unless the UPSTREAM_SYNC_AUTOMERGE variable is 'false'),
+#                which triggers fork-release.yml. On failed checks, comment on the pull request and fail the run.
+
+name: Fork - Sync Upstream Release
+
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to merge (defaults to upstream's latest release)
+        type: string
+        required: false
+
+cache-mode: none
+permissions: {}
+
+concurrency:
+  group: fork-upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: FreeTubeApp/FreeTube
+  FORK_BRANCH: stable
+
+jobs:
+  merge:
+    if: github.repository != 'FreeTubeApp/FreeTube'
+    runs-on: ubuntu-latest
+
+    # Pushes and pull requests use UPSTREAM_SYNC_TOKEN, as GITHUB_TOKEN can not push changes to workflow files
+    permissions:
+      contents: read
+
+    outputs:
+      action: ${{ steps.merge.outputs.action }}
+      tag: ${{ steps.release.outputs.tag }}
+      branch: ${{ steps.release.outputs.branch }}
+      sha: ${{ steps.merge.outputs.sha }}
+      pr_number: ${{ steps.pr.outputs.number }}
+
+    steps:
+    - name: Check for the sync token
+      shell: bash
+      env:
+        SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+      run: |
+        if [[ -z "$SYNC_TOKEN" ]]; then
+          echo '::error::The UPSTREAM_SYNC_TOKEN secret is not set. See FORK.md.'
+          exit 1
+        fi
+
+    - name: Find the upstream release
+      id: release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        INPUT_TAG: ${{ inputs.tag }}
+      run: |
+        if [[ -n "$INPUT_TAG" ]]; then
+          tag="$INPUT_TAG"
+        else
+          # /releases/latest excludes drafts and pre-releases
+          tag="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+        fi
+
+        # The tag ends up in ref names, branch names and Markdown, so only allow plain version tags
+        if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          echo "::error::Unexpected upstream tag name: ${tag}"
+          exit 1
+        fi
+
+        {
+          echo "tag=${tag}"
+          echo "branch=upstream-sync/${tag}"
+        } >> "$GITHUB_OUTPUT"
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+      with:
+        ref: ${{ env.FORK_BRANCH }}
+        fetch-depth: 0
+        token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        persist-credentials: true
+
+    - name: Merge the upstream release
+      id: merge
+      shell: bash
+      env:
+        TAG: ${{ steps.release.outputs.tag }}
+        BRANCH: ${{ steps.release.outputs.branch }}
+      run: |
+        git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "+refs/tags/${TAG}:refs/upstream-tags/${TAG}"
+        upstream_commit="$(git rev-parse --verify "refs/upstream-tags/${TAG}^{commit}")"
+
+        if git merge-base --is-ancestor "$upstream_commit" HEAD; then
+          echo "action=up-to-date" >> "$GITHUB_OUTPUT"
+          echo "${FORK_BRANCH} already contains upstream ${TAG}." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" > /dev/null; then
+          echo "action=pending" >> "$GITHUB_OUTPUT"
+          echo "The branch ${BRANCH} already exists, so a pull request for upstream ${TAG} is already pending. Merge or delete it to continue." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git switch --create "$BRANCH"
+
+        if git merge --no-ff --no-edit -m "Merge upstream FreeTube ${TAG}" "$upstream_commit"; then
+          echo "action=merged" >> "$GITHUB_OUTPUT"
+        else
+          git diff --name-only --diff-filter=U > "${RUNNER_TEMP}/conflicts.txt"
+
+          if [[ ! -s "${RUNNER_TEMP}/conflicts.txt" ]]; then
+            echo '::error::git merge failed without reporting conflicted files.'
+            exit 1
+          fi
+
+          # Commit the conflict markers, so the conflicts can be resolved on the pull request branch
+          git add --all
+          git commit --no-edit -m "Merge upstream FreeTube ${TAG} (UNRESOLVED CONFLICTS)"
+          echo "action=conflict" >> "$GITHUB_OUTPUT"
+        fi
+
+        echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        git push origin "HEAD:refs/heads/${BRANCH}"
+
+    - name: Open a pull request
+      id: pr
+      if: steps.merge.outputs.action == 'merged' || steps.merge.outputs.action == 'conflict'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        ACTION: ${{ steps.merge.outputs.action }}
+        TAG: ${{ steps.release.outputs.tag }}
+        BRANCH: ${{ steps.release.outputs.branch }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        body="${RUNNER_TEMP}/body.md"
+        release_url="https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG}"
+
+        if [[ "$ACTION" == 'merged' ]]; then
+          title="Merge upstream FreeTube ${TAG}"
+          draft=false
+          {
+            echo "Merges upstream [FreeTube ${TAG}](${release_url}) into \`${FORK_BRANCH}\` without conflicts."
+            echo
+            echo "Checks are running in [this workflow run](${RUN_URL}). If they pass, \`${FORK_BRANCH}\` is fast-forwarded to this merge automatically, unless the \`UPSTREAM_SYNC_AUTOMERGE\` variable is \`false\`."
+            echo
+            echo 'If you merge this by hand, use **Create a merge commit**. Squash or rebase merging loses the link to the upstream tag, and the next sync would merge it again.'
+          } > "$body"
+        else
+          title="Merge upstream FreeTube ${TAG} (conflicts to resolve)"
+          draft=true
+          {
+            echo "Merging upstream [FreeTube ${TAG}](${release_url}) into \`${FORK_BRANCH}\` conflicts in these files:"
+            echo
+            sed 's/^/- `/; s/$/`/' "${RUNNER_TEMP}/conflicts.txt"
+            echo
+            echo 'The merge commit on this branch contains the conflict markers. To resolve:'
+            echo
+            echo '```sh'
+            echo "git fetch origin ${BRANCH}"
+            echo "git switch ${BRANCH}"
+            echo '# edit the files above, removing every <<<<<<< ======= >>>>>>> block'
+            echo 'git commit --all -m "Resolve upstream merge conflicts"'
+            echo 'git push'
+            echo '```'
+            echo
+            echo "Then mark this pull request ready and merge it with **Create a merge commit** (not squash or rebase, which lose the link to the upstream tag)."
+          } > "$body"
+        fi
+
+        number="$(gh api "repos/${GITHUB_REPOSITORY}/pulls" \
+          -f title="$title" \
+          -f head="$BRANCH" \
+          -f base="$FORK_BRANCH" \
+          -F body="@${body}" \
+          -F draft="$draft" \
+          --jq '.number')"
+
+        echo "number=${number}" >> "$GITHUB_OUTPUT"
+        echo "Opened pull request #${number}: ${title}" >> "$GITHUB_STEP_SUMMARY"
+
+        if [[ "$ACTION" == 'conflict' ]]; then
+          echo "::error::Merging upstream ${TAG} has conflicts, see pull request #${number}."
+          exit 1
+        fi
+
+  verify:
+    needs: merge
+    if: needs.merge.outputs.action == 'merged'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+      with:
+        ref: ${{ needs.merge.outputs.sha }}
+        persist-credentials: false
+
+    - name: Use Node.js 24.x
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 #v7.1.0
+      with:
+        node-version: 24.x
+        package-manager-cache: false
+
+    - name: Install pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 #v6.1.1
+      with:
+        version: 11
+        cache: false
+
+    - name: Lint, package and test
+      shell: bash
+      run: bash .github/fork/verify.sh
+
+  finalize:
+    needs: [merge, verify]
+    if: always() && needs.merge.outputs.action == 'merged'
+    runs-on: ubuntu-latest
+
+    permissions: {}
+
+    steps:
+    - name: Fast-forward the stable branch or report failed checks
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        VERIFY_RESULT: ${{ needs.verify.result }}
+        AUTOMERGE: ${{ vars.UPSTREAM_SYNC_AUTOMERGE }}
+        TAG: ${{ needs.merge.outputs.tag }}
+        BRANCH: ${{ needs.merge.outputs.branch }}
+        SHA: ${{ needs.merge.outputs.sha }}
+        PR_NUMBER: ${{ needs.merge.outputs.pr_number }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        if [[ "$VERIFY_RESULT" != 'success' ]]; then
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            -f body="Checks on this merge did not pass (${VERIFY_RESULT}), so \`${FORK_BRANCH}\` was not updated. See ${RUN_URL}." > /dev/null
+          echo "::error::Checks failed on the merge of upstream ${TAG}, see pull request #${PR_NUMBER}."
+          exit 1
+        fi
+
+        if [[ "$AUTOMERGE" == 'false' ]]; then
+          echo "Checks passed. Automatic merging is off, so pull request #${PR_NUMBER} waits for review." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        # force=false only allows a fast-forward, so this fails safely if stable moved since the merge was made.
+        # GitHub marks the pull request as merged once its head commit is on the base branch.
+        gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${FORK_BRANCH}" \
+          -f sha="$SHA" \
+          -F force=false > /dev/null
+
+        gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}" || true
+
+        echo "Merged upstream ${TAG} into ${FORK_BRANCH} (pull request #${PR_NUMBER})." >> "$GITHUB_STEP_SUMMARY"
