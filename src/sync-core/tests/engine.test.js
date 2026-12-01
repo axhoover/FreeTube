@@ -292,7 +292,10 @@ describe('SyncEngine', () => {
       assert.deepEqual(b.notes, a.notes)
       const raw = server.files.get('AppSync/testapp/notes.json').body.toString('utf8')
       assert.equal(raw.includes('top secret'), false)
-      assert.equal(raw.includes('n1'), false)
+      // Item keys must not leak either. (Searching the raw text for a short key
+      // like "n1" is flaky: it can occur by chance in the base64 ciphertext.)
+      assert.deepEqual(Object.keys(JSON.parse(raw)).sort(), ['collection', 'datasetId', 'encrypted', 'format'])
+      assert.deepEqual(Object.keys(JSON.parse(raw).encrypted).sort(), ['alg', 'data', 'iv', 'tag', 'v'])
       assert.ok(server.readJson('AppSync/testapp/manifest.json').encryption.kdf.salt)
     })
 
