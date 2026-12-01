@@ -65,6 +65,12 @@
       />
       <FtFlexBox>
         <FtButton
+          v-if="canInstallUpdate"
+          :label="installUpdateButtonLabel"
+          :disabled="updateInstallStage !== 'idle'"
+          @click="installUpdate"
+        />
+        <FtButton
           :label="t('Download From Site')"
           @click="openDownloadsPage"
         />
@@ -131,7 +137,7 @@ import { translateWindowTitle } from './helpers/strings'
 import { loadLocale } from './i18n/index'
 import { getLocalClip } from './helpers/api/local.js'
 import { getClipInvidious } from './helpers/api/invidious.js'
-import { FORK_LATEST_RELEASE_API_URL, getLatestForkRelease } from './helpers/forkUpdates.js'
+import { FORK_LATEST_RELEASE_API_URL, getLatestForkRelease } from '../forkUpdates/release.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -202,6 +208,7 @@ onMounted(async () => {
       document.addEventListener('auxclick', handleAuxClick)
       enableOpenUrl()
       store.dispatch('getExternalPlayerCmdArgumentsData')
+      reportLastUpdateInstall()
     }
 
     dataReady.value = true
@@ -258,6 +265,10 @@ const showReleaseNotes = ref(false)
 const changeLogTitle = ref('')
 const updateChangelog = ref('')
 const latestReleaseUrl = ref('')
+const canInstallUpdate = ref(false)
+/** @type {import('vue').Ref<'idle' | 'downloading' | 'installing' | 'restarting'>} */
+const updateInstallStage = ref('idle')
+const updateDownloadPercent = ref(0)
 
 /** @type {import('vue').ComputedRef<boolean>} */
 const checkForUpdates = computed(() => store.getters.getCheckForUpdates)
@@ -273,7 +284,7 @@ async function checkForNewUpdates() {
     return
   }
 
-  // Fork-specific: check this fork's own releases instead of upstream FreeTube's (see helpers/forkUpdates.js)
+  // Fork-specific: check this fork's own releases instead of upstream FreeTube's (see src/forkUpdates/release.js)
   try {
     const release = await getLatestForkRelease(packageDetails.version)
 
@@ -292,8 +303,78 @@ async function checkForNewUpdates() {
     latestVersionNumber.value = release.version
     latestReleaseUrl.value = release.url
     showUpdatesBanner.value = true
+
+    if (process.env.IS_ELECTRON) {
+      const support = await window.ftElectron.forkUpdateGetSupport()
+      canInstallUpdate.value = support.supported
+
+      if (!support.supported) {
+        console.warn('In-place updates are not available:', support.reason)
+      }
+    }
   } catch (error) {
     console.error('errored while checking for updates', FORK_LATEST_RELEASE_API_URL, error)
+  }
+}
+
+const installUpdateButtonLabel = computed(() => {
+  switch (updateInstallStage.value) {
+    case 'downloading':
+      return t('Fork Updates.Downloading', { percent: updateDownloadPercent.value })
+    case 'installing':
+      return t('Fork Updates.Installing')
+    case 'restarting':
+      return t('Fork Updates.Restarting')
+    default:
+      return t('Fork Updates.Install and Restart')
+  }
+})
+
+/**
+ * IPC errors arrive as "Error invoking remote method '<channel>': <message>"
+ * @param {unknown} error
+ */
+function getIpcErrorMessage(error) {
+  return String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+}
+
+// Fork-specific: downloads and installs the latest release in place, then FreeTube restarts (see src/main/forkUpdater.js)
+async function installUpdate() {
+  if (updateInstallStage.value !== 'idle') {
+    return
+  }
+
+  updateInstallStage.value = 'downloading'
+  updateDownloadPercent.value = 0
+
+  window.ftElectron.handleForkUpdateProgress((percent) => {
+    updateDownloadPercent.value = percent
+    updateInstallStage.value = percent < 100 ? 'downloading' : 'installing'
+  })
+
+  try {
+    await window.ftElectron.forkUpdateInstall()
+    updateInstallStage.value = 'restarting'
+  } catch (error) {
+    updateInstallStage.value = 'idle'
+    showToast(t('Fork Updates.Update failed', { message: getIpcErrorMessage(error) }), 15000)
+  } finally {
+    window.ftElectron.handleForkUpdateProgress(null)
+  }
+}
+
+// Fork-specific: the macOS installer finishes after FreeTube has quit, so its outcome is reported on the next start
+async function reportLastUpdateInstall() {
+  try {
+    const result = await window.ftElectron.forkUpdateTakeLastResult()
+
+    if (result?.status === 'ok') {
+      showToast(t('Fork Updates.Updated to version', { version: result.message }))
+    } else if (result?.status === 'error') {
+      showToast(t('Fork Updates.Update failed', { message: result.message }), 15000)
+    }
+  } catch (error) {
+    console.error(error)
   }
 }
 

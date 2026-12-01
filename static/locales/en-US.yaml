@@ -34,6 +34,13 @@ Close Banner: Close Banner
 Version {versionNumber} is now available!  Click for more details: Version {versionNumber} is now available!  Click
   for more details
 Download From Site: Download From Site
+Fork Updates:
+  Install and Restart: Install and Restart
+  Downloading: Downloading… {percent}%
+  Installing: Installing…
+  Restarting: Restarting…
+  Updated to version: Updated to version {version}
+  Update failed: 'Could not install the update: {message}'
 Are you sure you want to open this link?: Are you sure you want to open this link?
 
 # Global

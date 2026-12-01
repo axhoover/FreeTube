@@ -8,7 +8,7 @@ pnpm install --frozen-lockfile
 pnpm run lint
 pnpm run pack
 
-node --test src/renderer/helpers/tests/forkUpdates.test.mjs
+node --test src/forkUpdates/tests/*.test.mjs
 
 # Run any test scripts that fork features add to package.json (e.g. "test:sync")
 jq --raw-output '.scripts // {} | keys[] | select(test("^test(:|$)"))' package.json | while IFS= read -r script; do

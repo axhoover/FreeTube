@@ -40,7 +40,20 @@ release tag, for example `0.26.0-fork.7`. That number only grows as long as `sta
 builds always compare as newer, and a new upstream release (`0.26.1-fork.3`) is newer than any build of the previous one.
 
 The app's "new version available" banner checks this repository's latest release
-(`src/renderer/helpers/forkUpdates.js`) instead of upstream's, and its download button opens that release's page.
+(`src/forkUpdates/release.js`) instead of upstream's, and its download button opens that release's page.
+
+## In-place updates
+
+When a newer release exists, the release notes prompt also shows **Install and Restart** (`src/main/forkUpdater.js`).
+It downloads the update for the running platform, checks it against the release's `.sha256` file, and then:
+
+- **Windows** (copies installed with the setup .exe): once FreeTube has quit, runs the installer silently over the
+  existing installation; it starts FreeTube again when done. Not offered for the portable .exe or zip versions.
+- **macOS:** unpacks the .zip, checks the app's signature, bundle identifier and version, and once FreeTube has quit,
+  swaps the app bundle and opens the new one. The result appears as a message on the next start.
+  Not offered while FreeTube runs from the disk image or outside a folder it can write to; move it to Applications first.
+
+FreeTube quits normally first, so the final cloud sync and database cleanup finish before any file is replaced.
 
 ## One-time setup
 
@@ -59,7 +72,8 @@ The fork has no paid certificates, so:
 
 - **macOS:** builds are ad-hoc signed (as upstream's are) but not notarized. On first install, macOS blocks the app;
   allow it in System Settings → Privacy & Security → **Open Anyway**. The standard Electron updater (Squirrel.Mac) only
-  updates apps signed with an Apple Developer ID (US$99 per year), so in-place updates on macOS have to replace the
-  app bundle directly instead.
+  updates apps signed with an Apple Developer ID (US$99 per year), so in-place updates replace the app bundle
+  directly instead. macOS may ask once to allow FreeTube under Privacy & Security → App Management.
 - **Windows:** builds are unsigned. A browser-downloaded installer shows SmartScreen's "Windows protected your PC";
-  choose More info → Run anyway. Installing updates does not require a signature.
+  choose More info → Run anyway. In-place updates run the installer without that warning, since the app's own
+  downloads are not marked as coming from the internet.

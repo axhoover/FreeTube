@@ -20,6 +20,7 @@ import {
 import * as baseHandlers from '../datastores/handlers/base'
 import * as db from '../datastores/index'
 import { createCloudSyncService } from './cloudSync/service'
+import { getInstallSupport, installLatestRelease, removeLeftoverDownloads, takeLastInstallResult } from './forkUpdater'
 import { extractExpiryTimestamp, ImageCache } from './ImageCache'
 import { constants as fsConstants, existsSync } from 'fs'
 import asyncFs from 'fs/promises'
@@ -2309,6 +2310,31 @@ function runApp() {
       exitSyncDone = true
     }
   }
+
+  // ************************************************* //
+  // Fork-specific: in-place updates from this fork's GitHub releases (see forkUpdater.js)
+  // *********** //
+
+  // cloudSyncIpc is reused for its sender check and for passing error messages to the renderer
+  ipcMain.handle(IpcChannels.FORK_UPDATE_GET_SUPPORT, (event) => cloudSyncIpc(event, () => getInstallSupport()))
+  ipcMain.handle(IpcChannels.FORK_UPDATE_TAKE_LAST_RESULT, (event) => cloudSyncIpc(event, () => takeLastInstallResult()))
+
+  ipcMain.handle(IpcChannels.FORK_UPDATE_INSTALL, (event) => cloudSyncIpc(event, () => {
+    let lastPercent = -1
+
+    return installLatestRelease(({ received, total }) => {
+      const percent = Math.floor((received / total) * 100)
+
+      if (percent !== lastPercent) {
+        lastPercent = percent
+        sendToAllWindows(IpcChannels.FORK_UPDATE_PROGRESS, percent)
+      }
+    })
+  }))
+
+  setTimeout(() => {
+    removeLeftoverDownloads().catch(error => console.error(error))
+  }, 5 * 60 * 1000)
 
   // ************************************************* //
 

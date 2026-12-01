@@ -22,6 +22,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 let currentUpdateSearchInputTextListener
 let currentCloudSyncStatusListener
+let currentForkUpdateProgressListener
 
 export default {
   /**
@@ -400,6 +401,49 @@ export default {
       }
 
       ipcRenderer.on(IpcChannels.CLOUD_SYNC_STATUS, currentCloudSyncStatusListener)
+    }
+  },
+
+  /**
+   * Fork-specific: whether this installation can install updates in place
+   * @returns {Promise<import('../main/forkUpdater').InstallSupport>}
+   */
+  forkUpdateGetSupport: () => {
+    return ipcRenderer.invoke(IpcChannels.FORK_UPDATE_GET_SUPPORT)
+  },
+
+  /**
+   * Fork-specific: downloads and installs the latest release, then FreeTube quits and restarts
+   * @returns {Promise<void>}
+   */
+  forkUpdateInstall: () => {
+    return ipcRenderer.invoke(IpcChannels.FORK_UPDATE_INSTALL)
+  },
+
+  /**
+   * Fork-specific: the outcome of the last update installed on macOS, reported once
+   * @returns {Promise<import('../main/forkUpdater').InstallResult | null>}
+   */
+  forkUpdateTakeLastResult: () => {
+    return ipcRenderer.invoke(IpcChannels.FORK_UPDATE_TAKE_LAST_RESULT)
+  },
+
+  /**
+   * Fork-specific: pass `null` to clear the handler
+   * @param {((percent: number) => void) | null} handler
+   */
+  handleForkUpdateProgress: (handler) => {
+    if (currentForkUpdateProgressListener) {
+      ipcRenderer.off(IpcChannels.FORK_UPDATE_PROGRESS, currentForkUpdateProgressListener)
+      currentForkUpdateProgressListener = undefined
+    }
+
+    if (handler) {
+      currentForkUpdateProgressListener = (_, percent) => {
+        handler(percent)
+      }
+
+      ipcRenderer.on(IpcChannels.FORK_UPDATE_PROGRESS, currentForkUpdateProgressListener)
     }
   },
 }

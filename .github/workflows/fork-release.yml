@@ -1,5 +1,5 @@
 # Fork-specific: builds macOS and Windows packages from the stable branch and publishes them as a GitHub Release of this fork.
-# The app's update check (src/renderer/helpers/forkUpdates.js) reads these releases.
+# The app's update check (src/forkUpdates/release.js) reads these releases.
 #
 # Versions are `<upstream version>-fork.<n>`, where <n> counts the commits on stable that are not in the upstream release tag.
 # That count only grows while stable is not rewritten, so versions increase with every push (SemVer precedence).
