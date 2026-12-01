@@ -1,0 +1,271 @@
+# Fork-specific: builds macOS and Windows packages from the stable branch and publishes them as a GitHub Release of this fork.
+# The app's update check (src/renderer/helpers/forkUpdates.js) reads these releases.
+#
+# Versions are `<upstream version>-fork.<n>`, where <n> counts the commits on stable that are not in the upstream release tag.
+# That count only grows while stable is not rewritten, so versions increase with every push (SemVer precedence).
+# Asset names are fixed so that the app can pick the right file for its platform:
+#   FreeTube-<version>-mac-arm64.dmg / .zip, FreeTube-<version>-mac-x64.dmg / .zip,
+#   FreeTube-<version>-win-x64-setup.exe, FreeTube-<version>-win-x64-portable.exe,
+# each with a `<asset>.sha256` file in `sha256sum --binary` format (`<hex digest> *<asset>`).
+
+name: Fork - Release
+
+on:
+  push:
+    branches: [ stable ]
+    paths-ignore:
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+
+cache-mode: none
+permissions: {}
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: FreeTubeApp/FreeTube
+  # Upstream tags its releases as v<package.json version>-beta
+  UPSTREAM_TAG_SUFFIX: -beta
+
+jobs:
+  prepare:
+    if: github.repository != 'FreeTubeApp/FreeTube' && github.ref == 'refs/heads/stable'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    outputs:
+      skip: ${{ steps.release.outputs.skip }}
+      version: ${{ steps.version.outputs.version }}
+      release_id: ${{ steps.release.outputs.release_id }}
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Compute the version
+      id: version
+      shell: bash
+      run: |
+        base="$(jq --raw-output '.version' package.json)"
+        upstream_tag="v${base}${UPSTREAM_TAG_SUFFIX}"
+
+        if ! git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" "+refs/tags/${upstream_tag}:refs/upstream-tags/${upstream_tag}"; then
+          echo "::error::package.json version ${base} has no matching upstream tag ${upstream_tag}. stable should be based on an upstream release."
+          exit 1
+        fi
+
+        count="$(git rev-list --count "refs/upstream-tags/${upstream_tag}..HEAD")"
+        version="${base}-fork.${count}"
+
+        {
+          echo "version=${version}"
+          echo "tag=v${version}"
+          echo "upstream_tag=${upstream_tag}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Create a draft release
+      id: release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ steps.version.outputs.version }}
+        TAG: ${{ steps.version.outputs.tag }}
+        UPSTREAM_TAG: ${{ steps.version.outputs.upstream_tag }}
+      run: |
+        releases="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+
+        if jq --exit-status --arg tag "$TAG" 'any(.[]; .tag_name == $tag and (.draft | not))' <<< "$releases" > /dev/null; then
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          echo "Release ${TAG} already exists, nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+
+        # Remove drafts left behind by failed runs for the same version
+        jq --raw-output --arg tag "$TAG" '.[] | select(.tag_name == $tag and .draft) | .id' <<< "$releases" | while IFS= read -r id; do
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+        done
+
+        if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" > /dev/null; then
+          echo "::error::Tag ${TAG} already exists without a published release. Delete the tag to rebuild it."
+          exit 1
+        fi
+
+        notes="${RUNNER_TEMP}/notes.md"
+        {
+          echo "FreeTube fork build based on upstream [FreeTube ${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPO}/releases/tag/${UPSTREAM_TAG})."
+          echo
+          echo 'Downloads: `mac-arm64` for Apple silicon Macs, `mac-x64` for Intel Macs, `win-x64-setup` for the Windows installer.'
+        } > "$notes"
+
+        previous_tag="$(jq --raw-output '[.[] | select(.draft | not)][0].tag_name // empty' <<< "$releases")"
+
+        if [[ -n "$previous_tag" ]] && git rev-parse --quiet --verify "refs/tags/${previous_tag}^{commit}" > /dev/null; then
+          {
+            echo
+            echo "## Changes since ${previous_tag}"
+            echo
+            git log --first-parent --max-count=50 --format='- %s (%h)' "refs/tags/${previous_tag}..HEAD"
+          } >> "$notes"
+        fi
+
+        release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
+          -f tag_name="$TAG" \
+          -f target_commitish="$GITHUB_SHA" \
+          -f name="FreeTube ${VERSION}" \
+          -F body="@${notes}" \
+          -F draft=true \
+          -F prerelease=false \
+          --jq '.id')"
+
+        {
+          echo "skip=false"
+          echo "release_id=${release_id}"
+        } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+
+    permissions:
+      contents: write
+
+    strategy:
+      matrix:
+        include:
+        - runtime: mac-arm64
+          os: macos-latest
+          build-script: build:arm64
+
+        - runtime: mac-x64
+          os: macos-latest
+          build-script: build
+
+        - runtime: win-x64
+          os: windows-latest
+          build-script: build
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+      with:
+        persist-credentials: false
+
+    # Do not restore the pnpm cache, to avoid cache poisoning affecting releases
+    - name: Use Node.js 24.x
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 #v7.1.0
+      with:
+        node-version: 24.x
+        package-manager-cache: false
+
+    - name: Install pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 #v6.1.1
+      with:
+        version: 11
+        cache: false
+
+    - run: pnpm install --frozen-lockfile
+      shell: bash
+
+    - name: Set the version number
+      shell: bash
+      env:
+        VERSION: ${{ needs.prepare.outputs.version }}
+      run: |
+        package_json="$(jq --arg version "$VERSION" '.version = $version' package.json)"
+        echo -E "$package_json" > package.json
+
+    - name: Build
+      shell: bash
+      env:
+        BUILD_SCRIPT: ${{ matrix.build-script }}
+      run: pnpm run "$BUILD_SCRIPT"
+
+    - name: Upload release assets
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ needs.prepare.outputs.version }}
+        RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        RUNTIME: ${{ matrix.runtime }}
+      run: |
+        # electron-builder output names and the matching release asset names (indexed arrays, as macOS ships bash 3.2)
+        case "$RUNTIME" in
+          mac-arm64)
+            sources=("build/freetube-${VERSION}-arm64.dmg" "build/freetube-${VERSION}-arm64-mac.zip")
+            names=("FreeTube-${VERSION}-mac-arm64.dmg" "FreeTube-${VERSION}-mac-arm64.zip")
+            ;;
+          mac-x64)
+            sources=("build/freetube-${VERSION}.dmg" "build/freetube-${VERSION}-mac.zip")
+            names=("FreeTube-${VERSION}-mac-x64.dmg" "FreeTube-${VERSION}-mac-x64.zip")
+            ;;
+          win-x64)
+            sources=("build/freetube Setup ${VERSION}.exe" "build/freetube ${VERSION}.exe")
+            names=("FreeTube-${VERSION}-win-x64-setup.exe" "FreeTube-${VERSION}-win-x64-portable.exe")
+            ;;
+          *)
+            echo "::error::Unknown runtime ${RUNTIME}"
+            exit 1
+            ;;
+        esac
+
+        mkdir release-assets
+
+        for i in "${!sources[@]}"; do
+          if [[ ! -f "${sources[$i]}" ]]; then
+            echo "::error::Expected build output not found: ${sources[$i]}"
+            ls -la build
+            exit 1
+          fi
+
+          cp "${sources[$i]}" "release-assets/${names[$i]}"
+        done
+
+        cd release-assets
+
+        for name in *; do
+          if command -v sha256sum > /dev/null; then
+            sha256sum --binary "$name" > "${name}.sha256"
+          else
+            shasum --algorithm 256 --binary "$name" > "${name}.sha256"
+          fi
+        done
+
+        for name in *; do
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header "Authorization: Bearer ${GH_TOKEN}" \
+            --header 'Accept: application/vnd.github+json' \
+            --header 'Content-Type: application/octet-stream' \
+            --data-binary "@${name}" \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${name}" > /dev/null
+          echo "Uploaded ${name}"
+        done
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+    - name: Publish the release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        VERSION: ${{ needs.prepare.outputs.version }}
+      run: |
+        gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+          -F draft=false \
+          -f make_latest=true > /dev/null
+
+        echo "Published FreeTube ${VERSION}." >> "$GITHUB_STEP_SUMMARY"

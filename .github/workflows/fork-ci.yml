@@ -1,0 +1,42 @@
+# Fork-specific: checks pull requests into the fork's stable branch (upstream's Linter workflow only covers master and development).
+
+name: Fork - CI
+
+on:
+  pull_request:
+    branches: [ stable ]
+
+cache-mode: none
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Use Node.js 24.x
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 #v7.1.0
+      with:
+        node-version: 24.x
+        package-manager-cache: false
+
+    - name: Install pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 #v6.1.1
+      with:
+        version: 11
+        cache: false
+
+    - name: Lint, package and test
+      shell: bash
+      run: bash .github/fork/verify.sh
