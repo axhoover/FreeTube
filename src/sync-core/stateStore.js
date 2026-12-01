@@ -1,0 +1,98 @@
+// Persists the "base" snapshot of each collection: the state that this
+// device and the server agreed on at the end of the last successful sync.
+// The three-way merge needs it to tell "deleted here" apart from "added there".
+
+import { mkdir, readFile, rename, rm, writeFile } from 'fs/promises'
+import { join } from 'path'
+
+const META_FILE = 'meta.json'
+
+export class FileStateStore {
+  /**
+   * @param {string} directory a directory dedicated to one sync target
+   */
+  constructor(directory) {
+    this.directory = directory
+  }
+
+  /**
+   * @param {string} name
+   */
+  static collectionFile(name) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+      throw new Error(`Invalid collection name: ${name}`)
+    }
+    return `collection-${name}.json`
+  }
+
+  /**
+   * @param {string} fileName
+   */
+  async readJson(fileName) {
+    try {
+      return JSON.parse(await readFile(join(this.directory, fileName), 'utf8'))
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        return undefined
+      }
+      // A corrupt base is not fatal: the next sync just behaves like a first sync
+      if (error instanceof SyntaxError) {
+        return undefined
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Write to a temporary file first and rename it over the target, so a crash
+   * mid-write never leaves a truncated file behind.
+   * @param {string} fileName
+   * @param {any} value
+   */
+  async writeJson(fileName, value) {
+    await mkdir(this.directory, { recursive: true })
+    const target = join(this.directory, fileName)
+    const temporary = `${target}.${process.pid}.tmp`
+    await writeFile(temporary, JSON.stringify(value), 'utf8')
+    await rename(temporary, target)
+  }
+
+  /**
+   * @param {string} datasetId
+   * @param {string} name
+   * @returns {Promise<Record<string, any> | undefined>}
+   */
+  async loadBase(datasetId, name) {
+    const meta = await this.readJson(META_FILE)
+    if (meta?.datasetId !== datasetId) {
+      return undefined
+    }
+
+    const stored = await this.readJson(FileStateStore.collectionFile(name))
+    if (stored?.datasetId !== datasetId || typeof stored.items !== 'object' || stored.items === null) {
+      return undefined
+    }
+
+    return stored.items
+  }
+
+  /**
+   * @param {string} datasetId
+   * @param {string} name
+   * @param {Record<string, any>} items
+   */
+  async saveBase(datasetId, name, items) {
+    const meta = await this.readJson(META_FILE)
+    if (meta?.datasetId !== datasetId) {
+      // Different dataset (e.g. the server folder was recreated): old bases are meaningless
+      await this.clear()
+      await this.writeJson(META_FILE, { datasetId })
+    }
+
+    await this.writeJson(FileStateStore.collectionFile(name), { datasetId, items })
+  }
+
+  async clear() {
+    await rm(this.directory, { recursive: true, force: true })
+  }
+}

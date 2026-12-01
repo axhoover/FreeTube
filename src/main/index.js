@@ -2,7 +2,7 @@ import {
   app, BrowserWindow, dialog, Menu, ipcMain,
   powerSaveBlocker, screen, session, shell,
   nativeTheme, net, protocol, clipboard,
-  Tray, ClipboardItem,
+  Tray, ClipboardItem, safeStorage,
 } from 'electron'
 import path from 'path'
 import cp from 'child_process'
@@ -18,6 +18,8 @@ import {
   DARK_BASE_THEMES,
 } from '../constants'
 import * as baseHandlers from '../datastores/handlers/base'
+import * as db from '../datastores/index'
+import { createCloudSyncService } from './cloudSync/service'
 import { extractExpiryTimestamp, ImageCache } from './ImageCache'
 import { constants as fsConstants, existsSync } from 'fs'
 import asyncFs from 'fs/promises'
@@ -1721,34 +1723,7 @@ function runApp() {
             event,
             { event: SyncEvents.GENERAL.UPSERT, data }
           )
-          switch (data._id) {
-            // Update app menu on related setting update
-            case 'backendFallback':
-              backendFallback = data.value
-              await setMenu()
-              break
-            case 'backendPreference':
-              backendPreference = data.value
-              await setMenu()
-              break
-            case 'hideTrendingVideos':
-            case 'hidePopularVideos':
-            case 'hidePlaylists':
-              await setMenu()
-              break
-            case 'hideToTrayOnMinimize':
-              if (isTrayOnMinimizeSupported) {
-                trayOnMinimize = data.value
-                if (!trayOnMinimize) { showHiddenWindows() }
-              }
-              break
-            case 'baseTheme':
-              updateThemeSource(data.value)
-              break
-
-            default:
-              // Do nothing for unmatched settings
-          }
+          await handleSettingChangedInMainProcess(data._id, data.value)
           return null
 
         default:
@@ -1760,6 +1735,43 @@ function runApp() {
       else throw err.toString()
     }
   })
+
+  /**
+   * Main process side effects of a setting change, whether it came from
+   * a window or from cloud sync.
+   * @param {string} _id
+   * @param {any} value
+   */
+  async function handleSettingChangedInMainProcess(_id, value) {
+    switch (_id) {
+      // Update app menu on related setting update
+      case 'backendFallback':
+        backendFallback = value
+        await setMenu()
+        break
+      case 'backendPreference':
+        backendPreference = value
+        await setMenu()
+        break
+      case 'hideTrendingVideos':
+      case 'hidePopularVideos':
+      case 'hidePlaylists':
+        await setMenu()
+        break
+      case 'hideToTrayOnMinimize':
+        if (isTrayOnMinimizeSupported) {
+          trayOnMinimize = value
+          if (!trayOnMinimize) { showHiddenWindows() }
+        }
+        break
+      case 'baseTheme':
+        updateThemeSource(value)
+        break
+
+      default:
+        // Do nothing for unmatched settings
+    }
+  }
 
   // *********** //
   // History
@@ -2187,6 +2199,117 @@ function runApp() {
     }
   }
 
+  function sendToAllWindows(channel, payload) {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (isFreeTubeUrl(window.webContents.getURL())) {
+        window.webContents.send(channel, payload)
+      }
+    }
+  }
+
+  // ************************************************* //
+  // Cloud sync (settings, history, playlists, profiles over WebDAV)
+  // *********** //
+
+  const cloudSync = createCloudSyncService({
+    userDataPath: app.getPath('userData'),
+    safeStorage,
+    db,
+    onStatus: (status) => sendToAllWindows(IpcChannels.CLOUD_SYNC_STATUS, status),
+
+    // Push changes that came from the server into the open windows,
+    // using the same events that keep multiple windows in sync
+    onApplied: async (collection, { upserts, deletes }) => {
+      switch (collection) {
+        case 'settings':
+          for (const { _id, value } of upserts) {
+            sendToAllWindows(IpcChannels.SYNC_SETTINGS, { event: SyncEvents.GENERAL.UPSERT, data: { _id, value } })
+            await handleSettingChangedInMainProcess(_id, value)
+          }
+          // Deleted settings fall back to their defaults after a restart
+          break
+
+        case 'history':
+          sendToAllWindows(IpcChannels.SYNC_HISTORY, { event: SyncEvents.GENERAL.OVERWRITE, data: await baseHandlers.history.find() })
+          break
+
+        case 'searchHistory':
+          sendToAllWindows(IpcChannels.SYNC_SEARCH_HISTORY, { event: SyncEvents.GENERAL.OVERWRITE, data: await baseHandlers.searchHistory.find() })
+          break
+
+        case 'profiles':
+          for (const profile of upserts) {
+            sendToAllWindows(IpcChannels.SYNC_PROFILES, { event: SyncEvents.GENERAL.UPSERT, data: profile })
+          }
+          for (const _id of deletes) {
+            sendToAllWindows(IpcChannels.SYNC_PROFILES, { event: SyncEvents.GENERAL.DELETE, data: _id })
+          }
+          break
+
+        case 'playlists':
+          for (const playlist of upserts) {
+            sendToAllWindows(IpcChannels.SYNC_PLAYLISTS, { event: SyncEvents.GENERAL.UPSERT, data: playlist })
+          }
+          for (const _id of deletes) {
+            sendToAllWindows(IpcChannels.SYNC_PLAYLISTS, { event: SyncEvents.GENERAL.DELETE, data: _id })
+          }
+          break
+      }
+    },
+  })
+
+  /**
+   * IPC errors lose their class when sent to the renderer, so send the message only
+   * @param {Electron.IpcMainInvokeEvent} event
+   * @param {() => Promise<any>} action
+   */
+  async function cloudSyncIpc(event, action) {
+    if (!isFreeTubeUrl(event.senderFrame.url)) {
+      return
+    }
+
+    try {
+      return await action()
+    } catch (error) {
+      throw error?.message ?? String(error)
+    }
+  }
+
+  ipcMain.handle(IpcChannels.CLOUD_SYNC_GET_CONFIG, (event) => cloudSyncIpc(event, () => cloudSync.getConfig()))
+  ipcMain.handle(IpcChannels.CLOUD_SYNC_SET_CONFIG, (event, update) => cloudSyncIpc(event, () => cloudSync.setConfig(update)))
+  ipcMain.handle(IpcChannels.CLOUD_SYNC_GET_STATUS, (event) => cloudSyncIpc(event, async () => cloudSync.getStatus()))
+  ipcMain.handle(IpcChannels.CLOUD_SYNC_NOW, (event) => cloudSyncIpc(event, () => cloudSync.syncNow()))
+  ipcMain.handle(IpcChannels.CLOUD_SYNC_TEST, (event, candidate) => cloudSyncIpc(event, () => cloudSync.testConnection(candidate)))
+
+  ipcMain.on(IpcChannels.CLOUD_SYNC_RENDERER_READY, (event) => {
+    if (isFreeTubeUrl(event.senderFrame.url)) {
+      cloudSync.handleRendererReady().catch(error => console.error(error))
+    }
+  })
+
+  let exitSyncDone = false
+
+  // A window opened after the exit sync (macOS keeps the app running) means
+  // there may be new changes to sync when the app really quits
+  app.on('browser-window-created', () => {
+    exitSyncDone = false
+  })
+
+  async function runExitSync() {
+    if (exitSyncDone) {
+      return
+    }
+
+    try {
+      await cloudSync.syncBeforeExit()
+    } catch (error) {
+      console.error(error)
+    } finally {
+      // Set even on failure, otherwise quitting would retry forever
+      exitSyncDone = true
+    }
+  }
+
   // ************************************************* //
 
   let resourcesCleanUpDone = false
@@ -2204,13 +2327,26 @@ function runApp() {
     app.on('will-quit', e => {
       // Let app quit when the cleanup is finished
 
-      if (resourcesCleanUpDone) { return }
+      if (resourcesCleanUpDone && exitSyncDone) { return }
 
       e.preventDefault()
-      cleanUpResources().finally(() => {
+      runExitSync().finally(cleanUpResources).finally(() => {
         // Quit AFTER the resources cleanup is finished
         // Which calls the listener again, which is why we have the variable
 
+        app.quit()
+      })
+    })
+  }
+
+  if (process.platform !== 'darwin') {
+    // `window-all-closed` isn't emitted when quitting via `app.quit()` (e.g. from the tray),
+    // so make sure the final cloud sync still happens
+    app.on('will-quit', e => {
+      if (exitSyncDone) { return }
+
+      e.preventDefault()
+      runExitSync().finally(() => {
         app.quit()
       })
     })
@@ -2223,7 +2359,7 @@ function runApp() {
   }
 
   function handleQuit() {
-    cleanUpResources().finally(() => {
+    runExitSync().finally(cleanUpResources).finally(() => {
       mainWindow = null
       if (process.platform !== 'darwin') {
         app.quit()

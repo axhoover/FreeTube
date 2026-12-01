@@ -73,6 +73,7 @@ import PrivacySettings from '../../components/PrivacySettings.vue'
 import DataSettings from '../../components/DataSettings/DataSettings.vue'
 import DistractionSettings from '../../components/DistractionSettings/DistractionSettings.vue'
 import ProxySettings from '../../components/ProxySettings/ProxySettings.vue'
+import CloudSyncSettings from '../../components/CloudSyncSettings/CloudSyncSettings.vue'
 import SponsorBlockSettings from '../../components/SponsorBlockSettings.vue'
 import ParentalControlSettings from '../../components/ParentalControlSettings.vue'
 import ExperimentalSettings from '../../components/ExperimentalSettings/ExperimentalSettings.vue'
@@ -155,6 +156,12 @@ const settingsComponentsData = computed(() => {
             title: t('Settings.Proxy Settings.Proxy Settings'),
             icon: ['fas', 'network-wired'],
             component: ProxySettings
+          },
+          {
+            type: 'cloud-sync',
+            title: t('Settings.Cloud Sync Settings.Cloud Sync Settings'),
+            icon: ['fas', 'rotate-right'],
+            component: CloudSyncSettings
           }
         ]
       : []),

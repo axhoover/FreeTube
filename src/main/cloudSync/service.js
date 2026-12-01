@@ -1,0 +1,445 @@
+// Runs cloud sync in the Electron main process: stores the configuration,
+// schedules syncs (startup, interval, exit, on demand) and reports status.
+//
+// Everything app-specific is injected, so this file has no knowledge of
+// windows or IPC; see src/main/index.js for the wiring.
+
+import { createHash, randomUUID } from 'crypto'
+import { mkdir, readFile, rename, writeFile } from 'fs/promises'
+import { hostname } from 'os'
+import { join } from 'path'
+
+import { FileStateStore, SyncEngine, WebDavClient, splitRemotePath } from '../../sync-core/index.js'
+import { COLLECTION_NAMES, createFreeTubeCollections } from './collections.js'
+
+const APP_ID = 'freetube'
+const CONFIG_VERSION = 1
+const MIN_INTERVAL_MINUTES = 1
+const MAX_INTERVAL_MINUTES = 24 * 60
+const EXIT_SYNC_TIMEOUT_MS = 15_000
+
+/**
+ * @typedef {object} PublicConfig what the renderer sees (never contains secrets)
+ * @property {boolean} enabled
+ * @property {string} serverUrl
+ * @property {string} username
+ * @property {string} remoteFolder
+ * @property {number} intervalMinutes
+ * @property {Record<string, boolean>} collections
+ * @property {boolean} hasPassword
+ * @property {boolean} hasPassphrase
+ * @property {boolean} secretsEncrypted true when secrets are protected by the OS keychain
+ * @property {string} deviceName
+ */
+
+/**
+ * @typedef {object} SyncStatus
+ * @property {boolean} running
+ * @property {number | null} lastSyncAt
+ * @property {'never' | 'ok' | 'partial' | 'error'} lastOutcome
+ * @property {string | null} lastError
+ * @property {{ name: string, ok: boolean, error?: string }[]} lastCollections
+ */
+
+function defaultConfig() {
+  return {
+    version: CONFIG_VERSION,
+    enabled: false,
+    serverUrl: '',
+    username: '',
+    remoteFolder: `AppSync/${APP_ID}`,
+    intervalMinutes: 5,
+    collections: {
+      settings: true,
+      profiles: true,
+      playlists: true,
+      history: true,
+      searchHistory: false,
+    },
+    secrets: {
+      password: null,
+      passphrase: null,
+    },
+    deviceId: randomUUID(),
+    deviceName: hostname(),
+  }
+}
+
+/**
+ * @param {object} options
+ * @param {string} options.userDataPath
+ * @param {Electron.SafeStorage} options.safeStorage
+ * @param {typeof import('../../datastores/index')} options.db
+ * @param {(collection: string, changes: { upserts: any[], deletes: string[] }) => Promise<void> | void} options.onApplied
+ * @param {(status: SyncStatus) => void} options.onStatus
+ */
+export function createCloudSyncService({ userDataPath, safeStorage, db, onApplied, onStatus }) {
+  const directory = join(userDataPath, 'cloud-sync')
+  const configPath = join(directory, 'config.json')
+
+  let config = null
+  let intervalHandle = null
+  let startupSyncRequested = false
+
+  /** @type {Promise<void> | null} */
+  let currentSync = null
+
+  /** @type {SyncStatus} */
+  const status = {
+    running: false,
+    lastSyncAt: null,
+    lastOutcome: 'never',
+    lastError: null,
+    lastCollections: [],
+  }
+
+  // ---------- configuration ----------
+
+  async function loadConfig() {
+    if (config) {
+      return config
+    }
+
+    let stored = null
+    try {
+      stored = JSON.parse(await readFile(configPath, 'utf8'))
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        console.error('Cloud sync: could not read the config, using defaults', error)
+      }
+    }
+
+    const defaults = defaultConfig()
+    config = {
+      ...defaults,
+      ...stored,
+      collections: { ...defaults.collections, ...stored?.collections },
+      secrets: { ...defaults.secrets, ...stored?.secrets },
+    }
+
+    if (!stored) {
+      // Persist the generated device id
+      await saveConfig()
+    }
+
+    return config
+  }
+
+  async function saveConfig() {
+    await mkdir(directory, { recursive: true })
+    const temporary = `${configPath}.tmp`
+    await writeFile(temporary, JSON.stringify(config, null, 2), { encoding: 'utf8', mode: 0o600 })
+    await rename(temporary, configPath)
+  }
+
+  /**
+   * @param {string} value
+   */
+  function protectSecret(value) {
+    if (safeStorage.isEncryptionAvailable()) {
+      return { encrypted: true, data: safeStorage.encryptString(value).toString('base64') }
+    }
+
+    // e.g. Linux without a keyring: the config file is only readable by this user
+    return { encrypted: false, data: value }
+  }
+
+  /**
+   * @param {{ encrypted: boolean, data: string } | null} secret
+   * @returns {string | null}
+   */
+  function revealSecret(secret) {
+    if (!secret) {
+      return null
+    }
+
+    if (!secret.encrypted) {
+      return secret.data
+    }
+
+    try {
+      return safeStorage.decryptString(Buffer.from(secret.data, 'base64'))
+    } catch (error) {
+      console.error('Cloud sync: could not decrypt a stored secret', error)
+      return null
+    }
+  }
+
+  /**
+   * @returns {PublicConfig}
+   */
+  function toPublicConfig() {
+    return {
+      enabled: config.enabled,
+      serverUrl: config.serverUrl,
+      username: config.username,
+      remoteFolder: config.remoteFolder,
+      intervalMinutes: config.intervalMinutes,
+      collections: { ...config.collections },
+      hasPassword: config.secrets.password !== null,
+      hasPassphrase: config.secrets.passphrase !== null,
+      secretsEncrypted: safeStorage.isEncryptionAvailable(),
+      deviceName: config.deviceName,
+    }
+  }
+
+  async function getConfig() {
+    await loadConfig()
+    return toPublicConfig()
+  }
+
+  /**
+   * Validates and applies a partial update from the settings page.
+   * `password` / `passphrase`: undefined keeps the stored value, '' removes it.
+   * @param {Partial<PublicConfig> & { password?: string, passphrase?: string }} update
+   */
+  async function setConfig(update) {
+    await loadConfig()
+
+    const next = structuredClone(config)
+
+    if (update.serverUrl !== undefined) {
+      next.serverUrl = String(update.serverUrl).trim()
+      if (next.serverUrl !== '') {
+        // Throws a readable error for bad URLs
+        // eslint-disable-next-line no-new
+        new WebDavClient({ baseUrl: next.serverUrl })
+      }
+    }
+
+    if (update.username !== undefined) {
+      next.username = String(update.username).trim()
+    }
+
+    if (update.remoteFolder !== undefined) {
+      const segments = splitRemotePath(update.remoteFolder)
+      if (segments.length === 0) {
+        throw new Error('The remote folder must not be empty')
+      }
+      next.remoteFolder = segments.join('/')
+    }
+
+    if (update.intervalMinutes !== undefined) {
+      const minutes = Math.round(Number(update.intervalMinutes))
+      if (!Number.isFinite(minutes)) {
+        throw new Error('The sync interval must be a number')
+      }
+      next.intervalMinutes = Math.min(MAX_INTERVAL_MINUTES, Math.max(MIN_INTERVAL_MINUTES, minutes))
+    }
+
+    if (update.collections !== undefined) {
+      for (const name of COLLECTION_NAMES) {
+        if (typeof update.collections[name] === 'boolean') {
+          next.collections[name] = update.collections[name]
+        }
+      }
+    }
+
+    if (update.deviceName !== undefined) {
+      next.deviceName = String(update.deviceName).trim() || hostname()
+    }
+
+    if (typeof update.password === 'string') {
+      next.secrets.password = update.password === '' ? null : protectSecret(update.password)
+    }
+
+    if (typeof update.passphrase === 'string') {
+      next.secrets.passphrase = update.passphrase === '' ? null : protectSecret(update.passphrase)
+    }
+
+    if (update.enabled !== undefined) {
+      next.enabled = update.enabled === true
+    }
+
+    if (next.enabled && next.serverUrl === '') {
+      throw new Error('Enter the server URL before turning sync on')
+    }
+
+    const wasEnabled = config.enabled
+    config = next
+    await saveConfig()
+
+    reschedule()
+
+    if (config.enabled && !wasEnabled) {
+      syncNow().catch(() => {})
+    }
+
+    return toPublicConfig()
+  }
+
+  // ---------- syncing ----------
+
+  /**
+   * One folder of base snapshots per server + account + remote folder, so
+   * switching servers never merges against the wrong base.
+   */
+  function stateDirectory() {
+    const target = JSON.stringify([config.serverUrl, config.username, config.remoteFolder])
+    const id = createHash('sha256').update(target).digest('hex').slice(0, 16)
+    return join(directory, 'state', id)
+  }
+
+  function createClient(serverUrl = config.serverUrl, username = config.username, password = revealSecret(config.secrets.password) ?? '') {
+    return new WebDavClient({ baseUrl: serverUrl, username, password })
+  }
+
+  async function runSync() {
+    const engine = new SyncEngine({
+      client: createClient(),
+      remotePath: config.remoteFolder,
+      appId: APP_ID,
+      collections: createFreeTubeCollections({ db, onApplied, enabled: config.collections }),
+      stateStore: new FileStateStore(stateDirectory()),
+      passphrase: revealSecret(config.secrets.passphrase),
+      device: { deviceId: config.deviceId, deviceName: config.deviceName },
+    })
+
+    return await engine.sync()
+  }
+
+  /**
+   * Starts a sync, or joins the one already running.
+   * Rejects with the error when the whole sync fails.
+   */
+  function syncNow() {
+    if (currentSync) {
+      return currentSync
+    }
+
+    currentSync = (async () => {
+      await loadConfig()
+
+      if (!config.enabled || config.serverUrl === '') {
+        return
+      }
+
+      status.running = true
+      onStatus({ ...status })
+
+      try {
+        const results = await runSync()
+        const failed = results.filter(result => !result.ok)
+
+        status.lastOutcome = failed.length === 0 ? 'ok' : 'partial'
+        status.lastError = failed.length === 0 ? null : failed.map(result => `${result.name}: ${result.error}`).join('\n')
+        status.lastCollections = results.map(({ name, ok, error }) => ({ name, ok, error }))
+
+        if (failed.length > 0) {
+          console.error('Cloud sync: some collections failed', failed)
+        }
+      } catch (error) {
+        status.lastOutcome = 'error'
+        status.lastError = error?.message ?? String(error)
+        status.lastCollections = []
+        console.error('Cloud sync failed', error)
+        throw error
+      } finally {
+        status.running = false
+        status.lastSyncAt = Date.now()
+        onStatus({ ...status })
+      }
+    })().finally(() => {
+      currentSync = null
+    })
+
+    return currentSync
+  }
+
+  function reschedule() {
+    if (intervalHandle) {
+      clearInterval(intervalHandle)
+      intervalHandle = null
+    }
+
+    if (config?.enabled) {
+      intervalHandle = setInterval(() => {
+        syncNow().catch(() => {})
+      }, config.intervalMinutes * 60_000)
+    }
+  }
+
+  /**
+   * Called when a window has loaded its data and is listening for changes,
+   * so that the first sync's changes show up in it. Only the first call syncs.
+   */
+  async function handleRendererReady() {
+    await loadConfig()
+    reschedule()
+
+    if (!startupSyncRequested) {
+      startupSyncRequested = true
+      syncNow().catch(() => {})
+    }
+  }
+
+  /**
+   * Final sync before the app quits. Waits for a running sync, then syncs once
+   * more to include the latest changes. Never takes longer than the timeout.
+   */
+  async function syncBeforeExit() {
+    if (intervalHandle) {
+      clearInterval(intervalHandle)
+      intervalHandle = null
+    }
+
+    await loadConfig().catch(() => {})
+    if (!config?.enabled) {
+      return
+    }
+
+    let timeout
+    const timedOut = new Promise(resolve => {
+      timeout = setTimeout(resolve, EXIT_SYNC_TIMEOUT_MS)
+    })
+
+    const sync = (async () => {
+      await currentSync?.catch(() => {})
+      await syncNow().catch(() => {})
+    })()
+
+    await Promise.race([sync, timedOut])
+    clearTimeout(timeout)
+  }
+
+  /**
+   * Checks the connection settings from the settings page without saving them.
+   * @param {{ serverUrl: string, username: string, password?: string, remoteFolder: string }} candidate
+   *   `password` undefined means "use the stored password"
+   */
+  async function testConnection(candidate) {
+    await loadConfig()
+
+    const password = typeof candidate.password === 'string' ? candidate.password : (revealSecret(config.secrets.password) ?? '')
+    const client = createClient(String(candidate.serverUrl).trim(), String(candidate.username).trim(), password)
+    await client.testConnection()
+
+    const segments = splitRemotePath(candidate.remoteFolder)
+    const manifest = await client.get([...segments, 'manifest.json'])
+
+    if (!manifest.found) {
+      return { folderExists: false, encrypted: false, appId: null }
+    }
+
+    let parsed = null
+    try {
+      parsed = JSON.parse(manifest.body.toString('utf8'))
+    } catch {}
+
+    return { folderExists: true, encrypted: !!parsed?.encryption, appId: parsed?.appId ?? null }
+  }
+
+  function getStatus() {
+    return { ...status }
+  }
+
+  return {
+    getConfig,
+    setConfig,
+    getStatus,
+    syncNow,
+    testConnection,
+    handleRendererReady,
+    syncBeforeExit,
+  }
+}
