@@ -24,7 +24,7 @@ const MAX_ATTEMPTS = 4
 export class SyncError extends Error {
   /**
    * @param {string} message
-   * @param {'passphrase-required' | 'wrong-passphrase' | 'encryption-mismatch' | 'wrong-app' | 'bad-data' | 'contention'} code
+   * @param {'passphrase-required' | 'wrong-passphrase' | 'encryption-mismatch' | 'wrong-app' | 'bad-data' | 'contention' | 'etag-rejected'} code
    */
   constructor(message, code) {
     super(message)
@@ -302,9 +302,23 @@ export class SyncEngine {
     const { name } = collection
     const datasetId = this.manifest.datasetId
 
+    /** ETag sent with the previous, rejected upload */
+    let rejectedEtag = null
+
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const local = await collection.readLocal()
       const remote = await this.fetchCollection(name)
+
+      // The upload was refused as "changed since you read it", yet the file
+      // still has the same ETag: the server rejects its own ETags, and retrying
+      // can't help. Say so instead of blaming other devices.
+      if (rejectedEtag !== null && remote.exists && remote.etag === rejectedEtag) {
+        throw new SyncError(
+          `${name}: the server rejected the upload (HTTP 412) although ${name}.json hadn't changed. ` +
+          'A proxy or compression on the server is probably altering ETags.',
+          'etag-rejected'
+        )
+      }
 
       /** @type {Record<string, any>} */
       const remoteItems = {}
@@ -344,6 +358,7 @@ export class SyncEngine {
 
         if (!written) {
           // Another device wrote in between: start over with fresh data
+          rejectedEtag = remote.exists ? remote.etag : null
           continue
         }
       }

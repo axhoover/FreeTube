@@ -162,7 +162,10 @@ export class WebDavClient {
    * @returns {Promise<{ found: false } | { found: true, body: Buffer, etag: string | null }>}
    */
   async get(segments) {
-    const response = await this.request('GET', this.urlFor(segments), { 'Cache-Control': 'no-cache' })
+    // Ask for an uncompressed response: compressing servers and proxies may
+    // change the ETag (Apache's mod_deflate appends "-gzip"), and the changed
+    // ETag then never matches on upload (HTTP 412 forever).
+    const response = await this.request('GET', this.urlFor(segments), { 'Cache-Control': 'no-cache', 'Accept-Encoding': 'identity' })
 
     if (response.status === 404) {
       await response.arrayBuffer().catch(() => {})
@@ -174,7 +177,7 @@ export class WebDavClient {
     }
 
     const body = Buffer.from(await response.arrayBuffer())
-    return { found: true, body, etag: usableEtag(response.headers.get('etag')) }
+    return { found: true, body, etag: usableEtag(response.headers.get('etag'), response.headers.get('content-encoding')) }
   }
 
   /**
@@ -214,13 +217,28 @@ export class WebDavClient {
 }
 
 /**
- * Weak ETags can't be used with If-Match (RFC 9110 requires strong comparison),
- * so treat them as absent rather than looping on 412 responses.
+ * Returns the ETag to send back in If-Match, or null if there is none usable.
+ *
+ * - Weak ETags can't be used with If-Match (RFC 9110 requires strong
+ *   comparison), so they're treated as absent.
+ * - If the server compressed the response anyway, Apache-style servers append
+ *   the encoding to the ETag ("abc" becomes "abc-gzip") but only accept the
+ *   original in If-Match, so the suffix is removed.
  * @param {string | null} etag
+ * @param {string | null} [contentEncoding]
  */
-function usableEtag(etag) {
+export function usableEtag(etag, contentEncoding = null) {
   if (!etag || etag.startsWith('W/')) {
     return null
   }
+
+  const encoding = contentEncoding?.trim().toLowerCase()
+  if (encoding && encoding !== 'identity') {
+    const suffix = `-${encoding}"`
+    if (etag.length > suffix.length + 1 && etag.endsWith(suffix)) {
+      return `${etag.slice(0, -suffix.length)}"`
+    }
+  }
+
   return etag
 }
