@@ -2,7 +2,18 @@
 // Implements just enough of RFC 4918 for the client: PROPFIND (depth 0),
 // MKCOL, GET and PUT with If-Match / If-None-Match.
 
-export function createFakeWebDav({ username = 'user', password = 'pass' } = {}) {
+/**
+ * @param {object} [options]
+ * @param {string} [options.username]
+ * @param {string} [options.password]
+ * @param {'none' | 'unless-identity' | 'always'} [options.compression]
+ *   Emulates Apache's mod_deflate, which marks compressed responses with an
+ *   altered ETag ("abc-gzip") but only accepts the original ETag in If-Match.
+ *   'unless-identity' compresses unless the client sends `Accept-Encoding: identity`
+ *   (like Apache); 'always' compresses regardless (like some proxies).
+ * @param {boolean} [options.rejectIfMatch] answer every If-Match upload with 412
+ */
+export function createFakeWebDav({ username = 'user', password = 'pass', compression = 'none', rejectIfMatch = false } = {}) {
   /** @type {Map<string, { body: Buffer, etag: string }>} */
   const files = new Map()
   /** @type {Set<string>} */
@@ -54,6 +65,13 @@ export function createFakeWebDav({ username = 'user', password = 'pass' } = {}) 
         if (!file) {
           return new Response('', { status: 404 })
         }
+        // Clients that send no Accept-Encoding get Node fetch's default, "gzip, deflate"
+        const acceptEncoding = headers.get('accept-encoding') ?? 'gzip, deflate'
+        const compressed = compression === 'always' || (compression === 'unless-identity' && acceptEncoding !== 'identity')
+        if (compressed) {
+          // The body stays uncompressed: only the headers matter for these tests
+          return new Response(file.body, { status: 200, headers: { ETag: `${file.etag.slice(0, -1)}-gzip"`, 'Content-Encoding': 'gzip' } })
+        }
         return new Response(file.body, { status: 200, headers: { ETag: file.etag } })
       }
 
@@ -66,7 +84,7 @@ export function createFakeWebDav({ username = 'user', password = 'pass' } = {}) 
         const ifMatch = headers.get('if-match')
         const ifNoneMatch = headers.get('if-none-match')
 
-        if (ifMatch && (!existing || existing.etag !== ifMatch)) {
+        if (ifMatch && (rejectIfMatch || !existing || existing.etag !== ifMatch)) {
           return new Response('', { status: 412 })
         }
         if (ifNoneMatch === '*' && existing) {

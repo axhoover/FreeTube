@@ -251,6 +251,35 @@ describe('SyncEngine', () => {
     await assert.rejects(a.sync(), { name: 'WebDavError', kind: 'auth' })
   })
 
+  describe('servers that alter ETags', () => {
+    async function syncTwiceWithChange(fakeServer) {
+      const a = createDevice('a', fakeServer, stateDir)
+      a.notes = { n1: { id: 'n1', text: 'one', t: 1 } }
+      await a.sync()
+      a.notes.n2 = { id: 'n2', text: 'two', t: 2 }
+      return { a, results: await a.sync() }
+    }
+
+    it('asks for uncompressed downloads so the ETag stays usable (Apache mod_deflate)', async () => {
+      const { a, results } = await syncTwiceWithChange(createFakeWebDav({ compression: 'unless-identity' }))
+      assert.deepEqual(results.map(result => result.ok), [true])
+      assert.deepEqual(Object.keys(a.notes).sort(), ['n1', 'n2'])
+    })
+
+    it('removes an encoding suffix from the ETag when the response was compressed anyway', async () => {
+      const compressingServer = createFakeWebDav({ compression: 'always' })
+      const { results } = await syncTwiceWithChange(compressingServer)
+      assert.equal(results[0].ok, true)
+      assert.deepEqual(Object.keys(compressingServer.readJson('AppSync/testapp/notes.json').items).sort(), ['n1', 'n2'])
+    })
+
+    it('reports a server that rejects its own ETags instead of retrying as if another device wrote', async () => {
+      const { results } = await syncTwiceWithChange(createFakeWebDav({ rejectIfMatch: true }))
+      assert.equal(results[0].ok, false)
+      assert.match(results[0].error, /rejected the upload \(HTTP 412\) although notes\.json hadn't changed/)
+    })
+  })
+
   describe('encryption', () => {
     it('stores only ciphertext and syncs between devices with the same passphrase', async () => {
       const a = createDevice('a', server, stateDir, { passphrase: 'correct horse' })

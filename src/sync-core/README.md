@@ -122,6 +122,14 @@ Safety rules:
   local is changed.
 - Servers that don't return strong ETags get unconditional uploads (no
   concurrency protection). Nextcloud and WsgiDAV return strong ETags.
+- Downloads ask for `Accept-Encoding: identity`. Compressing servers and
+  proxies (Apache `mod_deflate`, Caddy `encode`) append the encoding to strong
+  ETags (`"abc"` becomes `"abc-gzip"`) but pass `If-Match` through unchanged,
+  so a compressed download's ETag would never match on upload. If a response
+  is compressed anyway, the matching suffix is removed from its ETag.
+- If an upload is refused (412) while the file's ETag hasn't changed, the
+  sync stops with an error saying the server rejects its own ETags, instead
+  of retrying as if another device had written.
 
 ## Tests
 
