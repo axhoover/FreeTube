@@ -59,6 +59,11 @@ const IpcChannels = {
   CLOUD_SYNC_TEST: 'cloud-sync-test',
   CLOUD_SYNC_STATUS: 'cloud-sync-status',
   CLOUD_SYNC_RENDERER_READY: 'cloud-sync-renderer-ready',
+
+  FORK_UPDATE_GET_SUPPORT: 'fork-update-get-support',
+  FORK_UPDATE_INSTALL: 'fork-update-install',
+  FORK_UPDATE_PROGRESS: 'fork-update-progress',
+  FORK_UPDATE_TAKE_LAST_RESULT: 'fork-update-take-last-result',
 }
 
 const DBActions = {
