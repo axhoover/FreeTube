@@ -9,7 +9,7 @@ name: Fork - Upstream Watch
 on:
   schedule:
     # Mondays and Thursdays, shortly before the Claude check reads the result
-    - cron: '41 14 * * 1,4'
+    - cron: '41 18 * * 1,4'
   workflow_dispatch:
     inputs:
       days:
