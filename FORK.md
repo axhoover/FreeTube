@@ -47,13 +47,18 @@ The app's "new version available" banner checks this repository's latest release
 When a newer release exists, the release notes prompt also shows **Install and Restart** (`src/main/forkUpdater.js`).
 It downloads the update for the running platform, checks it against the release's `.sha256` file, and then:
 
-- **Windows** (copies installed with the setup .exe): once FreeTube has quit, runs the installer silently over the
+- **Windows** (copies installed with the setup .exe): as FreeTube quits, starts the installer silently over the
   existing installation; it starts FreeTube again when done. Not offered for the portable .exe or zip versions.
+  If FreeTube is installed for all users (in Program Files), Windows asks for administrator approval.
 - **macOS:** unpacks the .zip, checks the app's signature, bundle identifier and version, and once FreeTube has quit,
   swaps the app bundle and opens the new one. The result appears as a message on the next start.
   Not offered while FreeTube runs from the disk image or outside a folder it can write to; move it to Applications first.
 
-FreeTube quits normally first, so the final cloud sync and database cleanup finish before any file is replaced.
+FreeTube quits normally first, so the final cloud sync finishes before any file is replaced.
+
+Each step is logged to `fork-update.log` in FreeTube's data folder (`%APPDATA%\FreeTube` on Windows,
+`~/Library/Application Support/FreeTube` on macOS). On the next start, FreeTube shows whether the update installed;
+if it did not, the downloaded installer or archive is kept so it can be installed by hand.
 
 ## One-time setup
 

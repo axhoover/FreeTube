@@ -2495,7 +2495,8 @@ function runApp() {
   }
 
   function getLinkUrl(argv) {
-    if (argv.length > 1) {
+    // Fork-specific: the Windows installer starts FreeTube with --updated after an in-place update (see forkUpdater.js)
+    if (argv.length > 1 && argv[argv.length - 1] !== '--updated') {
       return baseUrl(argv[argv.length - 1])
     } else {
       return null
