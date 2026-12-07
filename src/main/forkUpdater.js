@@ -3,20 +3,24 @@
  *
  * The builds are not signed with paid certificates, which rules out electron-updater on macOS
  * (Squirrel.Mac only accepts updates for apps signed with an Apple Developer ID). Instead:
- * - Windows (installer builds): download the NSIS installer, then once FreeTube has quit,
- *   run it silently. It installs over the existing installation and starts FreeTube again.
+ * - Windows (installer builds): download the NSIS installer, then start it silently from the app's `quit` event,
+ *   after the final cloud sync. It waits for FreeTube's processes to exit, installs over the existing installation
+ *   and starts FreeTube again. This is how electron-updater installs on quit, without a script host in between.
  * - macOS: download the .zip, unpack and check it, then once FreeTube has quit,
  *   swap the app bundle for the new one and open it.
  * Downloads are checked against the SHA-256 files that .github/workflows/fork-release.yml publishes.
  *
- * In both cases a helper process waits for FreeTube to exit, so the normal quit sequence
- * (final cloud sync, database compaction) finishes before any file is replaced.
+ * In both cases the normal quit sequence (final cloud sync) finishes before any file is replaced.
+ *
+ * Every step is appended to `<userData>/fork-update.log`, and a marker file records the version being installed.
+ * On the next start, the marker is compared with the running version, so an update that silently did not
+ * install is reported instead of going unnoticed.
  */
 
 import { app, net } from 'electron'
 import { execFile, spawn } from 'child_process'
 import { createHash } from 'crypto'
-import { constants as fsConstants, createWriteStream } from 'fs'
+import { appendFileSync, constants as fsConstants, createWriteStream, renameSync, statSync } from 'fs'
 import fs from 'fs/promises'
 import path from 'path'
 import { Readable, Transform } from 'stream'
@@ -56,6 +60,39 @@ function getWorkDirectory() {
 /** Written by the macOS helper script, read and removed on the next start */
 function getResultFilePath() {
   return path.join(app.getPath('userData'), 'fork-update-result.txt')
+}
+
+/** Records the version being installed, read and removed on the next start */
+function getPendingFilePath() {
+  return path.join(app.getPath('userData'), 'fork-update-pending.json')
+}
+
+export function getLogFilePath() {
+  return path.join(app.getPath('userData'), 'fork-update.log')
+}
+
+const MAX_LOG_BYTES = 256 * 1024
+
+/**
+ * Appends a line to the update log. Synchronous, so it also works from the `quit` event, and never throws.
+ * @param {string} message
+ */
+function log(message) {
+  const logFile = getLogFilePath()
+
+  try {
+    try {
+      if (statSync(logFile).size > MAX_LOG_BYTES) {
+        renameSync(logFile, `${logFile}.old`)
+      }
+    } catch {
+      // No log yet
+    }
+
+    appendFileSync(logFile, `${new Date().toISOString()} ${message}\n`)
+  } catch (error) {
+    console.error('Could not write the update log', error)
+  }
 }
 
 /**
@@ -213,31 +250,35 @@ function spawnDetached(command, args, env) {
 }
 
 /**
- * Waits for this process to exit, then runs the installer silently.
- * `--updated` tells electron-builder's installer that this is an update, `--force-run` starts FreeTube afterwards.
- * The installer reuses the existing installation's folder and asks for elevation itself when that needs it.
+ * Starts the installer silently once FreeTube quits, from the `quit` event, which fires after the final cloud sync.
+ * `--updated` tells electron-builder's installer that this is an update: it waits for FreeTube's remaining processes
+ * to exit (stopping them if they don't), keeps the existing installation's folder and install mode, and asks for
+ * elevation itself if that is a per-machine installation. `--force-run` starts FreeTube afterwards.
  * @param {string} installerPath
  */
-async function startWindowsInstaller(installerPath) {
-  const script = [
-    "$ErrorActionPreference = 'Stop'",
-    // Throws if the process already exited or is still running after the timeout; either way, continue
-    'try { Wait-Process -Id ([int]$env:FT_UPDATE_PID) -Timeout 120 } catch { }',
-    "Start-Process -FilePath $env:FT_UPDATE_INSTALLER -ArgumentList '--updated', '/S', '--force-run'"
-  ].join('; ')
+function scheduleWindowsInstaller(installerPath) {
+  const args = ['--updated', '/S', '--force-run']
 
-  const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  app.once('quit', () => {
+    try {
+      // CreateProcess runs synchronously inside spawn, so the installer exists before this process exits
+      const child = spawn(installerPath, args, { detached: true, stdio: 'ignore' })
 
-  // Paths are passed through the environment, so they never need quoting inside the script
-  await spawnDetached(
-    powershell,
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', script],
-    {
-      ...process.env,
-      FT_UPDATE_PID: String(process.pid),
-      FT_UPDATE_INSTALLER: installerPath
+      // Without a listener, a failed start would throw while quitting
+      child.once('error', (error) => log(`The installer failed to start: ${error?.message ?? error}`))
+
+      if (child.pid === undefined) {
+        log(`Could not start the installer ${installerPath}`)
+      } else {
+        child.unref()
+        log(`Started the installer ${installerPath} ${args.join(' ')} (process ${child.pid})`)
+      }
+    } catch (error) {
+      log(`Could not start the installer ${installerPath}: ${error?.message ?? error}`)
     }
-  )
+  })
+
+  log(`The installer will start when FreeTube quits (FreeTube is ${process.execPath})`)
 }
 
 // All inputs come from environment variables, so no value is ever interpolated into the script
@@ -368,6 +409,7 @@ export async function installLatestRelease(onProgress) {
   }
 
   installStarted = true
+  log(`Installing the latest release over version ${packageDetails.version} (${process.platform} ${process.arch})`)
 
   try {
     const support = await getInstallSupport()
@@ -406,13 +448,24 @@ export async function installLatestRelease(onProgress) {
       throw new Error('The download does not match its published SHA-256 checksum.')
     }
 
+    log(`Downloaded ${assetName} to ${filePath}, SHA-256 verified`)
+
+    await fs.writeFile(getPendingFilePath(), JSON.stringify({
+      version: release.version,
+      previousVersion: packageDetails.version,
+      downloadPath: filePath,
+    }))
+
     if (process.platform === 'win32') {
-      await startWindowsInstaller(filePath)
+      scheduleWindowsInstaller(filePath)
     } else {
       await startMacBundleSwap(filePath, workDirectory, release.version)
+      log('Started the macOS install helper, it waits for FreeTube to quit')
     }
   } catch (error) {
     installStarted = false
+    log(`Update failed: ${error?.message ?? error}`)
+    await fs.rm(getPendingFilePath(), { force: true })
     throw error
   }
 
@@ -421,29 +474,68 @@ export async function installLatestRelease(onProgress) {
 }
 
 /**
- * The outcome of the last macOS install, which the helper records after FreeTube has quit.
- * Removed once read, so it is reported only once.
- * @returns {Promise<InstallResult | null>}
+ * @param {string} filePath
  */
-export async function takeLastInstallResult() {
-  const resultFile = getResultFilePath()
+async function readAndRemove(filePath) {
   let content
 
   try {
-    content = await fs.readFile(resultFile, 'utf8')
+    content = await fs.readFile(filePath, 'utf8')
   } catch {
     return null
   }
 
-  await fs.rm(resultFile, { force: true })
+  await fs.rm(filePath, { force: true })
+  return content
+}
 
-  const [status, ...message] = content.trim().split('\n')
+let lastInstallFailed = false
 
-  if (status !== 'ok' && status !== 'error') {
+/**
+ * The outcome of the last update, reported once on the next start:
+ * the macOS helper's own report if there is one, otherwise whether the running version is the one that was installed.
+ * @returns {Promise<InstallResult | null>}
+ */
+export async function takeLastInstallResult() {
+  const [macResult, pendingContent] = await Promise.all([
+    readAndRemove(getResultFilePath()),
+    readAndRemove(getPendingFilePath()),
+  ])
+
+  if (macResult !== null) {
+    const [status, ...message] = macResult.trim().split('\n')
+
+    if (status === 'ok' || status === 'error') {
+      log(`macOS install helper reported: ${macResult.trim()}`)
+      lastInstallFailed = status === 'error'
+      return { status, message: message.join('\n') }
+    }
+  }
+
+  if (pendingContent === null) {
     return null
   }
 
-  return { status, message: message.join('\n') }
+  let pending
+
+  try {
+    pending = JSON.parse(pendingContent)
+  } catch {
+    return null
+  }
+
+  if (pending?.version === packageDetails.version) {
+    log(`Now running version ${packageDetails.version}, the update was installed`)
+    return { status: 'ok', message: packageDetails.version }
+  }
+
+  lastInstallFailed = true
+  log(`Still running version ${packageDetails.version} after installing ${pending?.version}, the update did not install`)
+
+  return {
+    status: 'error',
+    message: `version ${pending?.version} did not install. You can run the downloaded installer (${pending?.downloadPath}) yourself. Details are in ${getLogFilePath()}`
+  }
 }
 
 /**
@@ -451,7 +543,8 @@ export async function takeLastInstallResult() {
  * Called a while after startup, as on Windows the installer may still be running from that folder.
  */
 export async function removeLeftoverDownloads() {
-  if (!installStarted) {
+  // Kept after a failed update, so it can be installed by hand
+  if (!installStarted && !lastInstallFailed) {
     await fs.rm(getWorkDirectory(), { recursive: true, force: true })
   }
 }
