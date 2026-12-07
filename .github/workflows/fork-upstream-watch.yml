@@ -1,0 +1,128 @@
+# Fork-specific: collects recent upstream activity that may matter before the next upstream release
+# (playback fixes on development, open pull requests, busy issues, YouTube.js / googlevideo releases),
+# and uploads it as the `upstream-watch` artifact (digest.json plus a readable digest.md).
+# A scheduled Claude check reads the newest artifact and proposes cherry-picks onto stable; see FORK.md.
+# This workflow only reads public data and changes nothing in either repository.
+
+name: Fork - Upstream Watch
+
+on:
+  schedule:
+    # Mondays and Thursdays, shortly before the Claude check reads the result
+    - cron: '41 14 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: How many days back to look
+        type: number
+        required: false
+        default: 14
+
+cache-mode: none
+permissions: {}
+
+concurrency:
+  group: fork-upstream-watch
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: FreeTubeApp/FreeTube
+
+jobs:
+  collect:
+    if: github.repository != 'FreeTubeApp/FreeTube'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+    - name: Collect upstream activity
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        DAYS: ${{ inputs.days || 14 }}
+        FORK_REPO: ${{ github.repository }}
+      run: |
+        if [[ ! "$DAYS" =~ ^[0-9]+$ ]] || (( DAYS < 1 || DAYS > 90 )); then
+          echo "::error::days must be a whole number from 1 to 90, got: ${DAYS}"
+          exit 1
+        fi
+
+        since="$(date --utc --date="${DAYS} days ago" '+%Y-%m-%dT%H:%M:%SZ')"
+        out="${RUNNER_TEMP}/upstream-watch"
+        mkdir -p "$out"
+
+        # Each API call writes one JSON file; jq then combines them into digest.json
+        gh api "repos/${UPSTREAM_REPO}/releases?per_page=5" \
+          --jq '[.[] | select(.draft | not) | {tag: .tag_name, published_at, url: .html_url}]' > "${out}/releases.json"
+
+        # Pull requests updated in the window, any state. /pulls has no "since" filter, so sort by update time and cut.
+        gh api "repos/${UPSTREAM_REPO}/pulls?state=all&sort=updated&direction=desc&per_page=100" \
+          --jq "[.[] | select(.updated_at >= \"${since}\") | {
+                  number, title, state, draft, base: .base.ref, user: .user.login,
+                  merged_at, updated_at, url: .html_url,
+                  labels: [.labels[].name]
+                }]" > "${out}/pulls.json"
+
+        # Issues (not pull requests) updated in the window, busiest first
+        gh api "repos/${UPSTREAM_REPO}/issues?state=all&sort=updated&direction=desc&since=${since}&per_page=100" \
+          --jq '[.[] | select(.pull_request | not) | {
+                  number, title, state, comments, reactions: .reactions.total_count,
+                  created_at, updated_at, closed_at, url: .html_url,
+                  labels: [.labels[].name]
+                }] | sort_by(-(.comments + .reactions))' > "${out}/issues.json"
+
+        # Commits on upstream development in the window (merged pull requests show up here with their number)
+        gh api "repos/${UPSTREAM_REPO}/commits?sha=development&since=${since}&per_page=100" \
+          --jq '[.[] | {sha: .sha[0:12], date: .commit.committer.date, title: (.commit.message | split("\n")[0]), url: .html_url}]' > "${out}/commits.json"
+
+        # Library releases that FreeTube's playback depends on
+        for repo in LuanRT/YouTube.js LuanRT/googlevideo LuanRT/BgUtils; do
+          gh api "repos/${repo}/releases?per_page=5" \
+            --jq "[.[] | select(.draft | not) | {repo: \"${repo}\", tag: .tag_name, published_at, url: .html_url}]"
+        done | jq --slurp 'add' > "${out}/libraries.json"
+
+        # What the fork's stable branch currently pins
+        gh api "repos/${FORK_REPO}/contents/package.json?ref=stable" --jq '.content' | base64 --decode \
+          | jq '{version, youtubei: .dependencies["youtubei.js"], googlevideo: .dependencies.googlevideo, bgutils: .dependencies["bgutils-js"]}' \
+          > "${out}/fork.json"
+
+        jq --null-input \
+          --arg generated_at "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" \
+          --arg since "$since" \
+          --slurpfile releases "${out}/releases.json" \
+          --slurpfile pulls "${out}/pulls.json" \
+          --slurpfile issues "${out}/issues.json" \
+          --slurpfile commits "${out}/commits.json" \
+          --slurpfile libraries "${out}/libraries.json" \
+          --slurpfile fork "${out}/fork.json" \
+          '{generated_at: $generated_at, since: $since, fork_stable: $fork[0],
+            upstream_releases: $releases[0], upstream_pulls: $pulls[0], upstream_issues: $issues[0],
+            upstream_development_commits: $commits[0], library_releases: $libraries[0]}' \
+          > "${out}/digest.json"
+
+        rm "${out}/releases.json" "${out}/pulls.json" "${out}/issues.json" "${out}/commits.json" "${out}/libraries.json" "${out}/fork.json"
+
+        # Readable version for the run summary. Titles are untrusted text, so strip characters that could break the Markdown.
+        jq --raw-output '
+          def clean: gsub("[`|<>\\[\\]\r\n]"; " ");
+          "# Upstream activity since \(.since)\n",
+          "Fork stable: \(.fork_stable.version), youtubei.js \(.fork_stable.youtubei), googlevideo \(.fork_stable.googlevideo), bgutils-js \(.fork_stable.bgutils)\n",
+          "## Upstream releases", (.upstream_releases[] | "- \(.tag) (\(.published_at[0:10]))"), "",
+          "## Library releases", (.library_releases[] | "- \(.repo) \(.tag) (\(.published_at[0:10]))"), "",
+          "## Pull requests", (.upstream_pulls[] | "- #\(.number) [\(if .merged_at then "merged" else .state end)] \(.title | clean) (base \(.base))"), "",
+          "## Busiest issues", (.upstream_issues[0:25][] | "- #\(.number) [\(.state)] \(.title | clean) (\(.comments) comments, \(.reactions) reactions)"), "",
+          "## Commits on development", (.upstream_development_commits[] | "- \(.sha) \(.title | clean)")
+        ' "${out}/digest.json" > "${out}/digest.md"
+
+        cat "${out}/digest.md" >> "$GITHUB_STEP_SUMMARY"
+        echo "OUT_DIR=${out}" >> "$GITHUB_ENV"
+
+    - name: Upload the digest
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
+      with:
+        name: upstream-watch
+        path: ${{ env.OUT_DIR }}
+        retention-days: 30
+        if-no-files-found: error
