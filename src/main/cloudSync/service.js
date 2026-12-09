@@ -29,6 +29,7 @@ const EXIT_SYNC_TIMEOUT_MS = 15_000
  * @property {boolean} hasPassword
  * @property {boolean} hasPassphrase
  * @property {boolean} secretsEncrypted true when secrets are protected by the OS keychain
+ * @property {boolean} keychainSkipped true when secrets are stored unencrypted on purpose (macOS, see usesSafeStorage)
  * @property {string} deviceName
  */
 
@@ -66,16 +67,34 @@ function defaultConfig() {
 }
 
 /**
+ * Whether secrets should be encrypted with Electron's safeStorage on this platform.
+ *
+ * Not on macOS: safeStorage keeps its key in the login keychain ("FreeTube Safe Storage"),
+ * and the keychain lets an app in by its partition ID. For an app that is not signed with an
+ * Apple-issued certificate (the fork's builds are ad-hoc signed, and a self-signed certificate
+ * has no Team ID either) that ID is the app's code hash, which changes with every build.
+ * So every update would ask for the keychain password again, even after "Always Allow".
+ * On macOS the secrets are therefore stored like on Linux without a keyring: in the config
+ * file, which only this user can read.
+ * @param {NodeJS.Platform} platform
+ */
+export function usesSafeStorage(platform) {
+  return platform !== 'darwin'
+}
+
+/**
  * @param {object} options
  * @param {string} options.userDataPath
- * @param {Electron.SafeStorage} options.safeStorage
+ * @param {Pick<Electron.SafeStorage, 'isEncryptionAvailable' | 'encryptString' | 'decryptString'>} options.safeStorage
  * @param {typeof import('../../datastores/index')} options.db
  * @param {(collection: string, changes: { upserts: any[], deletes: string[] }) => Promise<void> | void} options.onApplied
  * @param {(status: SyncStatus) => void} options.onStatus
+ * @param {NodeJS.Platform} [options.platform]
  */
-export function createCloudSyncService({ userDataPath, safeStorage, db, onApplied, onStatus }) {
+export function createCloudSyncService({ userDataPath, safeStorage, db, onApplied, onStatus, platform = process.platform }) {
   const directory = join(userDataPath, 'cloud-sync')
   const configPath = join(directory, 'config.json')
+  const keychainSkipped = !usesSafeStorage(platform)
 
   let config = null
   let intervalHandle = null
@@ -120,9 +139,41 @@ export function createCloudSyncService({ userDataPath, safeStorage, db, onApplie
     if (!stored) {
       // Persist the generated device id
       await saveConfig()
+    } else if (keychainSkipped) {
+      await moveSecretsOutOfKeychain()
     }
 
     return config
+  }
+
+  /**
+   * Secrets saved by older builds on macOS are encrypted with the keychain key.
+   * Decrypting them asks for the keychain password one last time; afterwards they are
+   * stored unencrypted and the keychain is no longer used.
+   * A secret that can't be decrypted (e.g. "Deny" was clicked) is left as it is,
+   * so the next start can try again, and entering it again in the settings replaces it.
+   */
+  async function moveSecretsOutOfKeychain() {
+    let changed = false
+
+    for (const name of ['password', 'passphrase']) {
+      const secret = config.secrets[name]
+      if (secret?.encrypted) {
+        const value = revealSecret(secret)
+        if (value !== null) {
+          config.secrets[name] = { encrypted: false, data: value }
+          changed = true
+        }
+      }
+    }
+
+    if (changed) {
+      await saveConfig()
+    }
+  }
+
+  function canEncrypt() {
+    return !keychainSkipped && safeStorage.isEncryptionAvailable()
   }
 
   async function saveConfig() {
@@ -136,11 +187,11 @@ export function createCloudSyncService({ userDataPath, safeStorage, db, onApplie
    * @param {string} value
    */
   function protectSecret(value) {
-    if (safeStorage.isEncryptionAvailable()) {
+    if (canEncrypt()) {
       return { encrypted: true, data: safeStorage.encryptString(value).toString('base64') }
     }
 
-    // e.g. Linux without a keyring: the config file is only readable by this user
+    // macOS (see usesSafeStorage) or Linux without a keyring: the config file is only readable by this user
     return { encrypted: false, data: value }
   }
 
@@ -178,7 +229,8 @@ export function createCloudSyncService({ userDataPath, safeStorage, db, onApplie
       collections: { ...config.collections },
       hasPassword: config.secrets.password !== null,
       hasPassphrase: config.secrets.passphrase !== null,
-      secretsEncrypted: safeStorage.isEncryptionAvailable(),
+      secretsEncrypted: canEncrypt(),
+      keychainSkipped,
       deviceName: config.deviceName,
     }
   }
