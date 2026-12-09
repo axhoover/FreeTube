@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Upstream tag to merge (defaults to upstream's latest release)
+        description: Upstream tag to merge (defaults to upstream's newest published release)
         type: string
         required: false
 
@@ -69,8 +69,9 @@ jobs:
         if [[ -n "$INPUT_TAG" ]]; then
           tag="$INPUT_TAG"
         else
-          # /releases/latest excludes drafts and pre-releases
-          tag="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+          # Upstream publishes every release as a pre-release (v<version>-beta), so /releases/latest always answers 404.
+          # Take the highest version among the recent published (non-draft) releases instead.
+          tag="$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=30" --jq '.[] | select(.draft | not) | .tag_name' | sort --version-sort | tail -n 1)"
         fi
 
         # The tag ends up in ref names, branch names and Markdown, so only allow plain version tags

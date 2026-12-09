@@ -15,7 +15,7 @@ Upstream tags its releases on its `master` branch, not on `development`, which i
 
 `.github/workflows/fork-upstream-sync.yml` runs daily (and on demand from the Actions tab, optionally with a specific tag):
 
-1. It looks up upstream's latest release (drafts and pre-releases excluded). If `stable` already contains it, it stops.
+1. It looks up upstream's newest published release (drafts excluded; upstream marks every release as a pre-release, so those count). If `stable` already contains it, it stops.
 2. It merges the release tag into a new `upstream-sync/<tag>` branch and opens a pull request.
 3. **No conflicts:** a separate job without access to secrets runs `.github/fork/verify.sh` (lint, webpack build, tests).
    If that passes, `stable` is fast-forwarded to the merge, which marks the pull request merged and starts a release build.
@@ -29,6 +29,16 @@ Updates are merged, not rebased. A merge keeps `stable`'s history intact, so res
 open pull requests against `stable` keep working, and release versions keep increasing.
 When merging a sync pull request by hand, use **Create a merge commit**: squash and rebase merges lose the link to
 the upstream tag, and the next run would merge the same release again.
+
+## Watching upstream between releases
+
+YouTube changes can break playback well before upstream's next release. `.github/workflows/fork-upstream-watch.yml`
+runs on Mondays and Thursdays (and on demand) and uploads an `upstream-watch` artifact with upstream's recent pull
+requests, busy issues, commits on `development`, and YouTube.js / googlevideo / BgUtils releases. It only reads.
+
+A scheduled Claude check reads that artifact afterwards. When an unreleased upstream fix matters for playback, it
+cherry-picks it with `git cherry-pick -x` onto a branch and opens a pull request against `stable`; the later sync
+merge of the upstream release then sees the same change. It also reports failed or cancelled fork release and sync runs.
 
 ## Releases
 
