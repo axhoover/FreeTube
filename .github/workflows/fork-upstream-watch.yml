@@ -1,7 +1,7 @@
 # Fork-specific: collects recent upstream activity that may matter before the next upstream release
 # (playback fixes on development, open pull requests, busy issues, YouTube.js / googlevideo releases),
-# and uploads it as the `upstream-watch` artifact (digest.json plus a readable digest.md).
-# A scheduled Claude check reads the newest artifact and proposes cherry-picks onto stable; see FORK.md.
+# and uploads it as the `upstream-watch` artifact (digest.json plus a readable digest.md). digest.json is also printed to the job log.
+# A scheduled Claude check reads the newest digest and proposes cherry-picks onto stable; see FORK.md.
 # This workflow only reads public data and changes nothing in either repository.
 
 name: Fork - Upstream Watch
@@ -117,6 +117,12 @@ jobs:
         ' "${out}/digest.json" > "${out}/digest.md"
 
         cat "${out}/digest.md" >> "$GITHUB_STEP_SUMMARY"
+
+        # Also print digest.json to the job log, between fixed markers: the scheduled check reads it from the log,
+        # as its network can reach the job log API but not the storage host that serves artifact downloads.
+        echo '----- BEGIN UPSTREAM WATCH DIGEST -----'
+        jq --compact-output '.' "${out}/digest.json"
+        echo '----- END UPSTREAM WATCH DIGEST -----'
         echo "OUT_DIR=${out}" >> "$GITHUB_ENV"
 
     - name: Upload the digest
