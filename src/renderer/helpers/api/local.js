@@ -680,7 +680,7 @@ export async function getLocalVideoInfo(id) {
   let nextResponse
   const context = htmlExtracts.session.context
 
-  if (!htmlExtracts.playerResponse && !htmlExtracts.nextResponse) {
+  if (/* !htmlExtracts.playerResponse && */ !htmlExtracts.nextResponse) {
     const combinedResponse = await htmlExtracts.session.actions.execute('/get_watch', {
       playerRequest: createPlayerRequestBody(id, player.signature_timestamp, contentPoToken),
       watchNextRequest: createWatchNextRequestBody(id)
@@ -698,11 +698,13 @@ export async function getLocalVideoInfo(id) {
       }).watchNextResponse
     }
   } else {
+    /* Using the player response from the HTML page leads to 403, there should be a way to use it with the correct environment
     if (htmlExtracts.playerResponse) {
       totalAdTimeMilliseconds = extractTotalAdTimeMilliseconds(htmlExtracts.playerResponse)
 
       playerResponse = { data: htmlExtracts.playerResponse }
-    } else {
+    } else */
+    {
       const requestBody = createPlayerRequestBody(id, player.signature_timestamp, contentPoToken)
       playerResponse = await htmlExtracts.session.actions.execute('/player', requestBody)
     }
