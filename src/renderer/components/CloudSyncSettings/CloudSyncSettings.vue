@@ -85,7 +85,13 @@
         {{ t('Settings.Cloud Sync Settings.Encryption Hint') }}
       </p>
       <p
-        v-if="!secretsEncrypted"
+        v-if="keychainSkipped"
+        class="cloudSyncHint"
+      >
+        {{ t('Settings.Cloud Sync Settings.Secrets Not In Keychain Hint') }}
+      </p>
+      <p
+        v-else-if="!secretsEncrypted"
         class="cloudSyncWarning"
       >
         {{ t('Settings.Cloud Sync Settings.Secrets Not Encrypted Warning') }}
@@ -173,6 +179,7 @@ const enabled = ref(false)
 const hasPassword = ref(false)
 const hasPassphrase = ref(false)
 const secretsEncrypted = ref(true)
+const keychainSkipped = ref(false)
 
 const form = reactive({
   serverUrl: '',
@@ -209,6 +216,7 @@ function applyConfig(config) {
   hasPassword.value = config.hasPassword
   hasPassphrase.value = config.hasPassphrase
   secretsEncrypted.value = config.secretsEncrypted
+  keychainSkipped.value = config.keychainSkipped === true
 
   form.serverUrl = config.serverUrl
   form.username = config.username

@@ -682,6 +682,7 @@ Settings:
     Encryption Hint: With a passphrase, data is encrypted before it leaves this computer. Use the same passphrase on every computer. It can't be recovered if you lose it.
     Device Name: Device Name
     Secrets Not Encrypted Warning: Your system keychain isn't available, so the password and passphrase are stored unencrypted in FreeTube's data folder.
+    Secrets Not In Keychain Hint: On macOS, the password and passphrase are stored unencrypted in FreeTube's data folder (readable only by your user account), not in the keychain, so updates don't ask for your keychain password.
     What to Sync: What to Sync
     Collections:
       Settings: Settings

@@ -103,7 +103,9 @@ Locally: `pnpm install`, then `pnpm run build`.
 - `src/main/cloudSync/service.js`: config, scheduling and status in the main
   process. Config lives in `<userData>/cloud-sync/config.json`; the password
   and passphrase are encrypted with the OS keychain (Electron `safeStorage`)
-  when available.
+  when available, except on macOS (see `usesSafeStorage` there: the fork's
+  builds aren't signed with an Apple Team ID, so the keychain would ask for
+  the password after every update).
 - `src/renderer/components/CloudSyncSettings/`: the settings page.
 
 Tests (Node's built-in runner, no extra dependencies):
