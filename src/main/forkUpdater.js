@@ -53,8 +53,49 @@ const MAX_CHECKSUM_FILE_BYTES = 4096
  * @property {number} total Bytes
  */
 
-function getWorkDirectory() {
+/** Holds one folder per update attempt, so a new attempt never has to delete an earlier one first */
+function getDownloadsRoot() {
   return path.join(app.getPath('temp'), 'freetube-fork-update')
+}
+
+/** @type {string | null} The current attempt's folder, never removed by cleanup */
+let currentWorkDirectory = null
+
+/** @type {Promise<void>} Serializes cleanups, so two never remove the same files at once */
+let cleanupQueue = Promise.resolve()
+
+/**
+ * Removes the folders of earlier update attempts, except the current one. Best effort: never throws.
+ * A failed removal only leaves files in the system's temporary folder, so it must not stop an update.
+ */
+function removeEarlierDownloads() {
+  cleanupQueue = cleanupQueue.then(async () => {
+    const root = getDownloadsRoot()
+    let entries
+
+    try {
+      entries = await fs.readdir(root)
+    } catch {
+      return
+    }
+
+    for (const entry of entries) {
+      const entryPath = path.join(root, entry)
+
+      if (entryPath === currentWorkDirectory) {
+        continue
+      }
+
+      try {
+        // Retries cover files that macOS services briefly recreate or hold while a large app bundle is removed
+        await fs.rm(entryPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+      } catch (error) {
+        log(`Could not remove the earlier download ${entryPath}: ${error?.message ?? error}`)
+      }
+    }
+  })
+
+  return cleanupQueue
 }
 
 /** Written by the macOS helper script, read and removed on the next start */
@@ -436,9 +477,11 @@ export async function installLatestRelease(onProgress) {
       throw new Error(`Release ${release.tagName} has unexpectedly large files.`)
     }
 
-    const workDirectory = getWorkDirectory()
-    await fs.rm(workDirectory, { recursive: true, force: true })
-    await fs.mkdir(workDirectory, { recursive: true })
+    // A fresh folder for this attempt; earlier attempts are cleaned up separately and can not make this one fail
+    await fs.mkdir(getDownloadsRoot(), { recursive: true })
+    const workDirectory = await fs.mkdtemp(path.join(getDownloadsRoot(), 'attempt-'))
+    currentWorkDirectory = workDirectory
+    await removeEarlierDownloads()
 
     const expectedDigest = parseSha256File(await downloadText(checksumAsset.downloadUrl, MAX_CHECKSUM_FILE_BYTES), assetName)
     const filePath = path.join(workDirectory, assetName)
@@ -545,6 +588,6 @@ export async function takeLastInstallResult() {
 export async function removeLeftoverDownloads() {
   // Kept after a failed update, so it can be installed by hand
   if (!installStarted && !lastInstallFailed) {
-    await fs.rm(getWorkDirectory(), { recursive: true, force: true })
+    await removeEarlierDownloads()
   }
 }
