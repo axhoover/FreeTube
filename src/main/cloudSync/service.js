@@ -9,7 +9,7 @@ import { mkdir, readFile, rename, writeFile } from 'fs/promises'
 import { hostname } from 'os'
 import { join } from 'path'
 
-import { FileStateStore, SyncEngine, WebDavClient, splitRemotePath } from '../../sync-core/index.js'
+import { FileBackupStore, FileStateStore, SyncEngine, WebDavClient, previewRestore, splitRemotePath } from '../../sync-core/index.js'
 import { COLLECTION_NAMES, createFreeTubeCollections } from './collections.js'
 
 const APP_ID = 'freetube'
@@ -40,6 +40,13 @@ const EXIT_SYNC_TIMEOUT_MS = 15_000
  * @property {'never' | 'ok' | 'partial' | 'error'} lastOutcome
  * @property {string | null} lastError
  * @property {{ name: string, ok: boolean, error?: string }[]} lastCollections
+ */
+
+/**
+ * @typedef {object} RestoreRequest
+ * @property {string} id a backup from `listBackups()`
+ * @property {'missing' | 'exact'} mode see RestoreMode in src/sync-core/restore.js
+ * @property {string[]} collections
  */
 
 function defaultConfig() {
@@ -95,6 +102,8 @@ export function createCloudSyncService({ userDataPath, safeStorage, db, onApplie
   const directory = join(userDataPath, 'cloud-sync')
   const configPath = join(directory, 'config.json')
   const keychainSkipped = !usesSafeStorage(platform)
+
+  const backupStore = new FileBackupStore(join(directory, 'backups'), { appId: APP_ID })
 
   let config = null
   let intervalHandle = null
@@ -336,18 +345,57 @@ export function createCloudSyncService({ userDataPath, safeStorage, db, onApplie
     return new WebDavClient({ baseUrl: serverUrl, username, password })
   }
 
-  async function runSync() {
-    const engine = new SyncEngine({
+  function createCollections() {
+    return createFreeTubeCollections({ db, onApplied, enabled: config.collections })
+  }
+
+  function createEngine() {
+    return new SyncEngine({
       client: createClient(),
       remotePath: config.remoteFolder,
       appId: APP_ID,
-      collections: createFreeTubeCollections({ db, onApplied, enabled: config.collections }),
+      collections: createCollections(),
       stateStore: new FileStateStore(stateDirectory()),
+      backupStore,
       passphrase: revealSecret(config.secrets.passphrase),
       device: { deviceId: config.deviceId, deviceName: config.deviceName },
     })
+  }
 
-    return await engine.sync()
+  function isConfigured() {
+    return config.enabled && config.serverUrl !== ''
+  }
+
+  /**
+   * Runs a sync or restore and keeps the status up to date.
+   * @param {() => Promise<import('../../sync-core/engine.js').CollectionResult[]>} action
+   */
+  async function runWithStatus(action) {
+    status.running = true
+    onStatus({ ...status })
+
+    try {
+      const results = await action()
+      const failed = results.filter(result => !result.ok)
+
+      status.lastOutcome = failed.length === 0 ? 'ok' : 'partial'
+      status.lastError = failed.length === 0 ? null : failed.map(result => `${result.name}: ${result.error}`).join('\n')
+      status.lastCollections = results.map(({ name, ok, error }) => ({ name, ok, error }))
+
+      if (failed.length > 0) {
+        console.error('Cloud sync: some collections failed', failed)
+      }
+    } catch (error) {
+      status.lastOutcome = 'error'
+      status.lastError = error?.message ?? String(error)
+      status.lastCollections = []
+      console.error('Cloud sync failed', error)
+      throw error
+    } finally {
+      status.running = false
+      status.lastSyncAt = Date.now()
+      onStatus({ ...status })
+    }
   }
 
   /**
@@ -362,40 +410,124 @@ export function createCloudSyncService({ userDataPath, safeStorage, db, onApplie
     currentSync = (async () => {
       await loadConfig()
 
-      if (!config.enabled || config.serverUrl === '') {
-        return
-      }
-
-      status.running = true
-      onStatus({ ...status })
-
-      try {
-        const results = await runSync()
-        const failed = results.filter(result => !result.ok)
-
-        status.lastOutcome = failed.length === 0 ? 'ok' : 'partial'
-        status.lastError = failed.length === 0 ? null : failed.map(result => `${result.name}: ${result.error}`).join('\n')
-        status.lastCollections = results.map(({ name, ok, error }) => ({ name, ok, error }))
-
-        if (failed.length > 0) {
-          console.error('Cloud sync: some collections failed', failed)
-        }
-      } catch (error) {
-        status.lastOutcome = 'error'
-        status.lastError = error?.message ?? String(error)
-        status.lastCollections = []
-        console.error('Cloud sync failed', error)
-        throw error
-      } finally {
-        status.running = false
-        status.lastSyncAt = Date.now()
-        onStatus({ ...status })
+      if (isConfigured()) {
+        await runWithStatus(() => createEngine().sync())
       }
     })().finally(() => {
       currentSync = null
     })
 
     return currentSync
+  }
+
+  // ---------- backups ----------
+
+  /**
+   * The backups that have something to restore with the current settings, newest first.
+   */
+  async function listBackups() {
+    await loadConfig()
+
+    const backups = await backupStore.list()
+    return backups
+      .map(backup => ({ ...backup, collections: COLLECTION_NAMES.filter(name => config.collections[name] && backup.collections.includes(name)) }))
+      .filter(backup => backup.collections.length > 0)
+  }
+
+  /**
+   * Checks a request from the settings page and reads the backup.
+   * @param {RestoreRequest} request
+   */
+  async function loadBackup(request) {
+    const backup = (await listBackups()).find(({ id }) => id === request?.id)
+    if (!backup) {
+      throw new Error('This backup no longer exists')
+    }
+
+    if (request.mode !== 'missing' && request.mode !== 'exact') {
+      throw new Error('Unknown restore mode')
+    }
+
+    const names = Array.isArray(request.collections) ? backup.collections.filter(name => request.collections.includes(name)) : []
+    if (names.length === 0) {
+      throw new Error('Choose what to restore')
+    }
+
+    /** @type {Record<string, Record<string, any>>} */
+    const items = {}
+    for (const name of names) {
+      items[name] = await backupStore.read(backup.id, name)
+    }
+    return items
+  }
+
+  /**
+   * What restoring would change on this computer. Changes nothing.
+   * @param {RestoreRequest} request
+   * @returns {Promise<Record<string, import('../../sync-core/restore.js').Changes>>} by collection
+   */
+  async function previewBackup(request) {
+    const backups = await loadBackup(request)
+
+    /** @type {Record<string, import('../../sync-core/restore.js').Changes>} */
+    const previews = {}
+    for (const collection of createCollections()) {
+      if (Object.hasOwn(backups, collection.name)) {
+        previews[collection.name] = await previewRestore(collection, backups[collection.name], request.mode)
+      }
+    }
+    return previews
+  }
+
+  /**
+   * Restores a backup on this computer and the server; other devices follow with their next sync.
+   * Rejects if anything could not be restored.
+   * @param {RestoreRequest} request
+   */
+  async function restoreBackup(request) {
+    // Read first: the sync below may make a new backup and delete an old one
+    const backups = await loadBackup(request)
+    const names = Object.keys(backups)
+
+    // Never at the same time as a sync. Another one may start while waiting, hence the loop.
+    // eslint-disable-next-line no-unmodified-loop-condition -- modified by syncNow
+    while (currentSync) {
+      await currentSync.catch(() => {})
+    }
+
+    if (!isConfigured()) {
+      throw new Error('Turn on cloud sync before restoring a backup')
+    }
+
+    currentSync = runWithStatus(async () => {
+      const engine = createEngine()
+
+      const syncResults = await engine.sync()
+      const failed = syncResults.filter(result => names.includes(result.name) && !result.ok)
+      if (failed.length > 0 || names.some(name => !syncResults.some(result => result.name === name))) {
+        throw new Error(['Nothing was restored, because syncing failed.', ...failed.map(({ name, error }) => `${name}: ${error}`)].join('\n'))
+      }
+
+      // So the restore itself can be undone. If this fails, nothing is restored.
+      const createdAt = Date.now()
+      for (const collection of engine.collections) {
+        if (names.includes(collection.name)) {
+          await backupStore.save(collection.name, await collection.readLocal(), { reason: 'before-restore', createdAt, asOf: createdAt })
+        }
+      }
+
+      const restoreResults = await engine.restore(backups, request.mode)
+      return syncResults.map(result => restoreResults.find(({ name }) => name === result.name) ?? result)
+    }).finally(() => {
+      currentSync = null
+    })
+
+    await currentSync
+
+    const failed = status.lastCollections.filter(({ name, ok }) => names.includes(name) && !ok)
+    if (failed.length > 0) {
+      throw new Error(['Not everything was restored.', ...failed.map(({ name, error }) => `${name}: ${error}`)].join('\n'))
+    }
   }
 
   function reschedule() {
@@ -491,6 +623,9 @@ export function createCloudSyncService({ userDataPath, safeStorage, db, onApplie
     getStatus,
     syncNow,
     testConnection,
+    listBackups,
+    previewBackup,
+    restoreBackup,
     handleRendererReady,
     syncBeforeExit,
   }

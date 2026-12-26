@@ -57,6 +57,9 @@ const IpcChannels = {
   CLOUD_SYNC_GET_STATUS: 'cloud-sync-get-status',
   CLOUD_SYNC_NOW: 'cloud-sync-now',
   CLOUD_SYNC_TEST: 'cloud-sync-test',
+  CLOUD_SYNC_LIST_BACKUPS: 'cloud-sync-list-backups',
+  CLOUD_SYNC_PREVIEW_BACKUP: 'cloud-sync-preview-backup',
+  CLOUD_SYNC_RESTORE_BACKUP: 'cloud-sync-restore-backup',
   CLOUD_SYNC_STATUS: 'cloud-sync-status',
   CLOUD_SYNC_RENDERER_READY: 'cloud-sync-renderer-ready',
 

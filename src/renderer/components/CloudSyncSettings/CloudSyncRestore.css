@@ -1,0 +1,13 @@
+.restoreText {
+  margin-inline: auto;
+  max-inline-size: 700px;
+  text-align: center;
+}
+
+.previewLine {
+  margin-block: 0.25em;
+}
+
+.wideSelect {
+  inline-size: min(100%, 340px);
+}

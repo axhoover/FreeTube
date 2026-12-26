@@ -82,8 +82,43 @@ Deleting the remote folder on the server is safe: on the next sync each
 computer re-uploads its data and the computers are merged again, as on the
 first sync. Nothing is deleted locally because of a missing server folder.
 
-Nextcloud also keeps previous versions of each file (**Versions** in the
-file's details), which can be restored if needed.
+## Backups and restoring
+
+Each computer keeps backups of the synced data for 14 days (at least the
+newest three, however old) in `cloud-sync/backups` in FreeTube's data folder:
+
+- once a day,
+- before a sync that removes a lot,
+- before a computer's first sync,
+- before every restore, so a restore can be undone.
+
+They hold what this computer and the server last agreed on, for the data that
+is turned on under **What to Sync**. Changes made since the last successful
+sync and device-specific settings are not included. They are not encrypted,
+just like FreeTube's own `.db` files next to them.
+
+To restore, open **Settings → Cloud Sync → Restore a Backup**, choose a backup
+and what to restore, check the preview, and press **Restore**. Sync has to be
+on. There are two modes:
+
+- **Bring back what's missing** adds history, playlists, playlist videos,
+  subscriptions etc. that are in the backup but no longer here. Everything
+  else stays as it is.
+- **Return exactly to this backup** also undoes changes made since, and
+  removes everything added since.
+
+The other computers follow with their next sync. If one of them deleted things
+before it learned of the restore, those deletions are ignored (delete them
+again if you meant it); what was watched or added there is kept. This needs a
+version with this feature on that computer. An older one still syncs, but if
+its own data was wiped, that wipe can undo the restore.
+
+If a computer's own data keeps getting damaged, turn off sync there before
+restoring.
+
+As a second safety net, Nextcloud keeps previous versions of each file
+(**Versions** in the file's details). Putting one back returns every computer
+to exactly that state for that file.
 
 ## Building the fork
 
@@ -97,7 +132,7 @@ Locally: `pnpm install`, then `pnpm run build`.
 ## For developers
 
 - `src/sync-core/`: the reusable, app-agnostic engine (WebDAV client,
-  three-way merge, encryption). See its README for the protocol.
+  three-way merge, encryption, backups). See its README for the protocol.
 - `src/main/cloudSync/collections.js`: how FreeTube's datastores map onto
   sync-core collections and the merge rules above.
 - `src/main/cloudSync/service.js`: config, scheduling and status in the main

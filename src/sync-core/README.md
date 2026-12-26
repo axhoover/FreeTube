@@ -20,9 +20,10 @@ An app provides one adapter per collection (see `CollectionAdapter` in
 | `mergeItem(base, local, remote, { firstSync, key })` | resolve an item changed on both sides |
 | `isValidItem(item, key)` | reject malformed items from the server |
 | `isUnmanagedKey(key)` *(optional)* | keys this device neither syncs nor deletes (e.g. device-specific settings) |
+| `memberLists` *(optional)* | lists inside items that are merged member by member, so restores can put back single members |
 
 ```js
-import { SyncEngine, WebDavClient, FileStateStore } from './sync-core/index.js'
+import { SyncEngine, WebDavClient, FileStateStore, FileBackupStore } from './sync-core/index.js'
 
 const engine = new SyncEngine({
   client: new WebDavClient({ baseUrl, username, password }),
@@ -30,6 +31,7 @@ const engine = new SyncEngine({
   appId: 'myapp',
   collections: [/* adapters */],
   stateStore: new FileStateStore('/path/to/app-data/sync-state/<target-hash>'),
+  backupStore: new FileBackupStore('/path/to/app-data/sync-backups', { appId: 'myapp' }), // optional
   passphrase: null, // or a string to enable encryption
   device: { deviceId, deviceName },
 })
@@ -65,9 +67,13 @@ client refuses a folder that belongs to a different app.
   "datasetId": "random UUID, changes if the folder is recreated",
   "createdAt": "ISO date",
   "createdBy": "device name",
-  "encryption": null
+  "encryption": null,
+  "restores": { "<collection>": { "id": "random UUID", "at": "ISO date" } }
 }
 ```
+
+`restores` is only there once a backup was restored. Clients that don't know
+it must leave unknown manifest fields alone (all versions so far do).
 
 With encryption, `encryption` is
 `{ "kdf": { "name": "scrypt", "N": 65536, "r": 8, "p": 1, "salt": "…" }, "keyCheck": { …encrypted blob… } }`.
@@ -107,7 +113,7 @@ For each collection:
    device wrote in between, the server answers 412 and the whole step is
    retried with fresh data, so concurrent writes are never lost.
 5. Apply the difference between the result and the local items locally.
-6. Save the result as the new base.
+6. Save the result as the new base, with the id of the collection's last restore.
 
 Every step is safe to interrupt: until step 6 completes, the next sync just
 redoes the merge against the previous base.
@@ -130,6 +136,39 @@ Safety rules:
 - If an upload is refused (412) while the file's ETag hasn't changed, the
   sync stops with an error saying the server rejects its own ETags, instead
   of retrying as if another device had written.
+
+## Backups and restores
+
+With a `backupStore`, the engine keeps old bases as gzipped files on the
+device instead of just replacing them: daily, and before a sync that removes a
+lot (`isLargeRemoval` in `restore.js`). The base is used rather than the local
+data, because damaged local data may be the reason for the removal. Before a
+first sync, when there is no base, it saves the local data. Backups are kept
+for 14 days, and the newest three of each collection for as long as needed.
+Failing to make a backup is logged, but doesn't stop the sync.
+
+`engine.restore({ <collection>: items }, mode)` restores items read with
+`backupStore.read()`. Call it right after a successful `sync()`, and save a
+backup of the current state first so it can be undone. The mode is `'missing'`
+(add what's missing) or `'exact'` (replace everything). `previewRestore()`
+counts what would change locally.
+
+A restore is uploaded like any other change, so up-to-date devices simply take
+it. The danger is a device that hasn't synced since before the restore, with
+deletions of its own, perhaps from the very problem that made the restore
+necessary: a normal merge would delete the restored items again. Therefore:
+
+1. The restoring device first writes a new id for the collection to
+   `restores` in the manifest (with `If-Match`), and then uploads the data.
+2. If anything changed, a syncing device reads the manifest again *after* the
+   collection. So it can't get restored data without also seeing the id.
+3. If the id differs from the one saved with its base, the device merges once
+   with these changes: its own deletions since the base are ignored, also in
+   `memberLists`, and `mergeItem` gets `firstSync: true`, so the server wins ties.
+
+If a restore is interrupted between the marker and the upload, no data has
+changed; after the upload, the next sync finishes it. A client that doesn't
+know about `restores` still syncs correctly, but its earlier deletions count.
 
 ## Tests
 

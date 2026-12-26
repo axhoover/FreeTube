@@ -6,6 +6,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
+import Datastore from '@seald-io/nedb'
+
+import { createFakeWebDav } from '../../../sync-core/tests/fakeWebDav.js'
 import { createCloudSyncService, usesSafeStorage } from '../service.js'
 
 /** Stands in for Electron's safeStorage; "encrypts" by reversing and counts keychain accesses. */
@@ -135,5 +138,94 @@ describe('cloud sync secrets', () => {
 
     assert.equal(safeStorage.calls, 0)
     assert.deepEqual((await readStoredSecrets()).password, encrypted('app-password'))
+  })
+})
+
+describe('cloud sync backups', () => {
+  const HISTORY = 'AppSync/freetube/history.json'
+  let userDataPath
+  let server
+  let db
+  let service
+
+  beforeEach(async (context) => {
+    userDataPath = await mkdtemp(join(tmpdir(), 'freetube-cloud-sync-test-'))
+    server = createFakeWebDav()
+    context.mock.method(globalThis, 'fetch', server.fetch)
+    context.mock.method(console, 'error', () => {})
+
+    db = Object.fromEntries(['settings', 'profiles', 'playlists', 'history', 'searchHistory'].map(name => [name, new Datastore({ inMemoryOnly: true })]))
+    service = createCloudSyncService({
+      userDataPath, safeStorage: createFakeSafeStorage(), db, onApplied: () => {}, onStatus: () => {}, platform: 'darwin',
+    })
+    await db.history.insertAsync(['v1', 'v2'].map((videoId, index) => ({ videoId, title: videoId, timeWatched: index + 1 })))
+    await service.setConfig({ serverUrl: 'https://cloud.test/dav/', username: 'user', password: 'pass', enabled: true, intervalMinutes: 1440 })
+    await service.syncNow()
+  })
+
+  afterEach(async () => {
+    server.setBeforeRequest(null)
+    await service.syncBeforeExit() // also stops the timer
+    await rm(userDataPath, { recursive: true, force: true })
+  })
+
+  const ids = async () => (await db.history.findAsync({})).map(({ videoId }) => videoId).sort()
+
+  async function wipe() {
+    await db.history.removeAsync({}, { multi: true })
+    await service.syncNow()
+    assert.deepEqual(server.readJson(HISTORY).items, {})
+  }
+
+  it('previews and restores a backup, and the restore can be undone', async () => {
+    const [backup] = await service.listBackups()
+    assert.equal(backup.reason, 'first-sync')
+    assert.deepEqual(backup.collections, ['history'])
+    await wipe()
+
+    const request = { id: backup.id, mode: 'missing', collections: ['history'] }
+    assert.equal((await service.previewBackup(request)).history.added, 2)
+    assert.deepEqual(await ids(), [])
+
+    await service.restoreBackup(request)
+    assert.deepEqual(await ids(), ['v1', 'v2'])
+    assert.deepEqual(Object.keys(server.readJson(HISTORY).items).sort(), ['v1', 'v2'])
+
+    const undo = (await service.listBackups()).find(({ reason }) => reason === 'before-restore')
+    await service.restoreBackup({ id: undo.id, mode: 'exact', collections: ['history'] })
+    assert.deepEqual(await ids(), [])
+  })
+
+  it('waits for a running sync', async () => {
+    const [{ id }] = await service.listBackups()
+    await wipe()
+    const sync = service.syncNow()
+    await service.restoreBackup({ id, mode: 'missing', collections: ['history'] })
+    await sync
+    assert.deepEqual(await ids(), ['v1', 'v2'])
+  })
+
+  it('restores nothing when the sync before it fails', async () => {
+    const [{ id }] = await service.listBackups()
+    await wipe()
+    const manifest = server.readJson('AppSync/freetube/manifest.json')
+    server.setBeforeRequest((method, path) => {
+      if (method === 'GET' && path === HISTORY) {
+        server.writeJson(HISTORY, { format: 'broken' })
+      }
+    })
+    await assert.rejects(service.restoreBackup({ id, mode: 'missing', collections: ['history'] }), /Nothing was restored/)
+    assert.deepEqual(await ids(), [])
+    assert.deepEqual(server.readJson('AppSync/freetube/manifest.json'), manifest)
+    assert.equal(service.getStatus().running, false)
+  })
+
+  it('refuses invalid requests, and restores while sync is off', async () => {
+    const [{ id }] = await service.listBackups()
+    await assert.rejects(service.restoreBackup({ id: '../x', mode: 'exact', collections: ['history'] }), /no longer exists/)
+    await assert.rejects(service.restoreBackup({ id, mode: 'all', collections: ['history'] }), /Unknown restore mode/)
+    await assert.rejects(service.restoreBackup({ id, mode: 'exact', collections: ['settings'] }), /Choose what to restore/)
+    await service.setConfig({ enabled: false })
+    await assert.rejects(service.restoreBackup({ id, mode: 'exact', collections: ['history'] }), /Turn on cloud sync/)
   })
 })
