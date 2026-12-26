@@ -378,6 +378,29 @@ export default {
   },
 
   /**
+   * @returns {Promise<import('../sync-core/backupStore').Backup[]>}
+   */
+  cloudSyncListBackups: () => {
+    return ipcRenderer.invoke(IpcChannels.CLOUD_SYNC_LIST_BACKUPS)
+  },
+
+  /**
+   * @param {import('../main/cloudSync/service').RestoreRequest} request
+   * @returns {Promise<Record<string, import('../sync-core/restore').Changes>>}
+   */
+  cloudSyncPreviewBackup: (request) => {
+    return ipcRenderer.invoke(IpcChannels.CLOUD_SYNC_PREVIEW_BACKUP, request)
+  },
+
+  /**
+   * @param {import('../main/cloudSync/service').RestoreRequest} request
+   * @returns {Promise<void>}
+   */
+  cloudSyncRestoreBackup: (request) => {
+    return ipcRenderer.invoke(IpcChannels.CLOUD_SYNC_RESTORE_BACKUP, request)
+  },
+
+  /**
    * Tells the main process this window is listening for data changes,
    * so the startup sync can begin.
    */

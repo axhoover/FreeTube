@@ -2281,6 +2281,9 @@ function runApp() {
   ipcMain.handle(IpcChannels.CLOUD_SYNC_GET_STATUS, (event) => cloudSyncIpc(event, async () => cloudSync.getStatus()))
   ipcMain.handle(IpcChannels.CLOUD_SYNC_NOW, (event) => cloudSyncIpc(event, () => cloudSync.syncNow()))
   ipcMain.handle(IpcChannels.CLOUD_SYNC_TEST, (event, candidate) => cloudSyncIpc(event, () => cloudSync.testConnection(candidate)))
+  ipcMain.handle(IpcChannels.CLOUD_SYNC_LIST_BACKUPS, (event) => cloudSyncIpc(event, () => cloudSync.listBackups()))
+  ipcMain.handle(IpcChannels.CLOUD_SYNC_PREVIEW_BACKUP, (event, request) => cloudSyncIpc(event, () => cloudSync.previewBackup(request)))
+  ipcMain.handle(IpcChannels.CLOUD_SYNC_RESTORE_BACKUP, (event, request) => cloudSyncIpc(event, () => cloudSync.restoreBackup(request)))
 
   ipcMain.on(IpcChannels.CLOUD_SYNC_RENDERER_READY, (event) => {
     if (isFreeTubeUrl(event.senderFrame.url)) {

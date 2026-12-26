@@ -14,7 +14,7 @@ import { join } from 'path'
 
 import Datastore from '@seald-io/nedb'
 
-import { FileStateStore, SyncEngine, WebDavClient } from '../../../sync-core/index.js'
+import { FileStateStore, SyncEngine, WebDavClient, previewRestore } from '../../../sync-core/index.js'
 import { createFakeWebDav } from '../../../sync-core/tests/fakeWebDav.js'
 import { createFreeTubeCollections } from '../collections.js'
 
@@ -37,12 +37,12 @@ function createInstall(name, server, stateDir, remotePath) {
     applied: [],
   }
 
-  install.sync = async () => {
+  const createEngine = () => {
     const client = server.real
       ? new WebDavClient({ baseUrl: server.url, username: server.username, password: server.password })
       : new WebDavClient({ baseUrl: 'https://cloud.test/dav/', username: 'user', password: 'pass', fetch: server.fetch })
 
-    const engine = new SyncEngine({
+    return new SyncEngine({
       client,
       remotePath,
       appId: 'freetube',
@@ -56,13 +56,19 @@ function createInstall(name, server, stateDir, remotePath) {
       stateStore: new FileStateStore(join(stateDir, name)),
       device: { deviceId: name, deviceName: name },
     })
+  }
 
-    const results = await engine.sync()
+  const check = (results) => {
     for (const result of results) {
       assert.equal(result.ok, true, `${name} ${result.name}: ${result.error}`)
     }
     return results
   }
+
+  install.sync = async () => check(await createEngine().sync())
+  install.restore = async (backups, mode) => check(await createEngine().restore(backups, mode))
+  install.preview = async (name, items, mode) => previewRestore(createEngine().collections.find(collection => collection.name === name), items, mode)
+  install.backUp = async () => Object.fromEntries(await Promise.all(createEngine().collections.map(async ({ name, readLocal }) => [name, await readLocal()])))
 
   install.setting = async (_id) => (await install.db.settings.findOneAsync({ _id }))?.value
   install.historyIds = async () => (await install.db.history.findAsync({})).map(doc => doc.videoId).sort()
@@ -350,4 +356,122 @@ describe('FreeTube collections', () => {
       assert.equal(Object.hasOwn(record, 'lastViewedPlaylistItemId'), false)
     }
   })
+
+  it('restores playlist videos and subscriptions without undoing newer changes', async () => {
+    const mac = createInstall('mac', server, stateDir, remotePath)
+    const win = createInstall('windows', server, stateDir, remotePath)
+    const channels = ['UC1', 'UC2', 'UC3'].map(id => ({ id, name: id, thumbnail: null }))
+    const profile = { _id: 'allChannels', name: 'All Channels', bgColor: '#000', textColor: '#fff', subscriptions: channels }
+    const playlist = { _id: 'watchLater', playlistName: 'Watch Later', videos: [video('v1', 'p1', 1), video('v2', 'p2', 2)], createdAt: 1, lastUpdatedAt: 2 }
+    await mac.db.profiles.insertAsync(profile)
+    await mac.db.playlists.insertAsync(playlist)
+    await mac.db.history.insertAsync(['v1', 'v2'].map((id, index) => historyRecord(id, 100 + index, 5)))
+    await mac.db.settings.insertAsync({ _id: 'baseTheme', value: 'dark' })
+    await mac.sync()
+    await win.sync()
+    const backup = await mac.backUp()
+
+    await win.db.profiles.updateAsync({ _id: 'allChannels' }, { ...profile, name: 'Renamed', subscriptions: [{ id: 'UC9', name: 'UC9', thumbnail: null }] })
+    await win.db.playlists.updateAsync({ _id: 'watchLater' }, { ...playlist, videos: [video('v3', 'p3', 3)], lastUpdatedAt: 3 })
+    await win.db.history.removeAsync({}, { multi: true })
+    await win.db.settings.updateAsync({ _id: 'baseTheme' }, { _id: 'baseTheme', value: 'light' })
+    await win.sync()
+    await mac.sync()
+
+    assert.deepEqual(await mac.preview('profiles', backup.profiles, 'missing'), { added: 0, changed: 1, removed: 0, membersAdded: 3, membersRemoved: 0 })
+    assert.deepEqual(await mac.preview('playlists', backup.playlists, 'exact'), { added: 0, changed: 1, removed: 0, membersAdded: 2, membersRemoved: 1 })
+    assert.deepEqual(await mac.preview('history', backup.history, 'missing'), { added: 2, changed: 0, removed: 0, membersAdded: 0, membersRemoved: 0 })
+
+    await mac.restore(backup, 'missing')
+    await win.sync()
+    for (const install of [mac, win]) {
+      const { name, subscriptions } = await install.profile('allChannels')
+      assert.equal(name, 'Renamed')
+      assert.deepEqual(subscriptions.map(({ id }) => id).toSorted(), ['UC1', 'UC2', 'UC3', 'UC9'])
+      assert.deepEqual((await install.playlist('watchLater')).videos.map(({ videoId }) => videoId).toSorted(), ['v1', 'v2', 'v3'])
+      assert.deepEqual(await install.historyIds(), ['v1', 'v2'])
+      assert.equal(await install.setting('baseTheme'), 'light')
+    }
+
+    await mac.restore(backup, 'exact')
+    await win.sync()
+    for (const install of [mac, win]) {
+      assert.deepEqual(await install.backUp(), backup)
+    }
+  })
+
+  // The first iPad app (freetube-ios) doesn't know about restores. This follows its SyncClient.swift:
+  // it needs these exact fields, only writes history.json, and only sends new viewings.
+  async function syncLikeFirstIPadApp(viewings) {
+    const auth = `Basic ${Buffer.from('user:pass').toString('base64')}`
+    const request = (method, name, headers = {}, body = undefined) => server.fetch(`https://cloud.test/dav/${remotePath}/${name}`, {
+      method, headers: { Authorization: auth, 'Accept-Encoding': 'identity', ...headers }, body,
+    })
+
+    const manifest = await (await request('GET', 'manifest.json')).json()
+    assert.equal(manifest.format, 'sync-core/1')
+    assert.equal(manifest.appId, 'freetube')
+    assert.equal(manifest.encryption, null)
+
+    let history
+    for (const name of ['profiles.json', 'playlists.json', 'history.json']) {
+      const response = await request('GET', name)
+      assert.equal(response.status, 200)
+      const document = await response.json()
+      assert.equal(document.format, 'sync-core/1')
+      assert.equal(document.datasetId, manifest.datasetId)
+      assert.ok(document.items !== null && typeof document.items === 'object' && !Array.isArray(document.items))
+      history = { document, etag: response.headers.get('etag') }
+    }
+
+    const { document, etag } = history
+    for (const { videoId, timeWatched, watchProgress } of viewings) {
+      const existing = document.items[videoId]
+      assert.ok(!existing || typeof existing.timeWatched === 'number')
+      if (!existing) {
+        document.items[videoId] = historyRecord(videoId, timeWatched, watchProgress)
+      } else if (existing.timeWatched < timeWatched) {
+        document.items[videoId] = { ...existing, timeWatched, watchProgress }
+      }
+    }
+    const response = await request('PUT', 'history.json', { 'If-Match': etag }, JSON.stringify({ ...document, updatedBy: 'iPad' }))
+    assert.equal(response.status, 204)
+  }
+
+  for (const mode of ['missing', 'exact']) {
+    it(`works with the first iPad app reconnecting after a restore (${mode})`, async (context) => {
+      if (server.real) {
+        context.skip('uses the fake server')
+        return
+      }
+
+      const mac = createInstall('mac', server, stateDir, remotePath)
+      const win = createInstall('windows', server, stateDir, remotePath)
+      await mac.db.history.insertAsync(['v1', 'v2', 'v3'].map((id, index) => historyRecord(id, 100 + index, 5)))
+      await mac.sync()
+      await win.sync()
+      const backup = await mac.backUp()
+
+      await mac.db.history.removeAsync({}, { multi: true })
+      await mac.db.history.insertAsync(historyRecord('junk', 200, 1))
+      await mac.sync()
+      await mac.restore(backup, mode)
+
+      // Watched offline: a restored video, a new one, and one with older progress than the server's
+      await syncLikeFirstIPadApp([
+        { videoId: 'v1', timeWatched: 300, watchProgress: 42 },
+        { videoId: 'plane', timeWatched: 301, watchProgress: 43 },
+        { videoId: 'v2', timeWatched: 1, watchProgress: 44 },
+      ])
+
+      for (const install of [win, mac]) {
+        await install.sync()
+        assert.deepEqual(await install.historyIds(), [...(mode === 'missing' ? ['junk'] : []), 'plane', 'v1', 'v2', 'v3'])
+        const items = (await install.backUp()).history
+        assert.equal(items.v1.watchProgress, 42)
+        assert.equal(items.v2.watchProgress, 5)
+      }
+      assert.ok(server.readJson(`${remotePath}/manifest.json`).restores.history.id)
+    })
+  }
 })

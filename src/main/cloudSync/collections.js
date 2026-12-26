@@ -39,6 +39,16 @@ export const DEVICE_SPECIFIC_SETTINGS = new Set([
 
 const HISTORY_PLAYLIST_FIELDS = ['lastViewedPlaylistId', 'lastViewedPlaylistType', 'lastViewedPlaylistItemId']
 
+const SUBSCRIPTIONS = {
+  keyOf: channel => channel?.id,
+}
+
+const PLAYLIST_VIDEOS = {
+  keyOf: video => video?.playlistItemId ?? video?.videoId,
+  // The same video added on both devices before they synced: keep one copy
+  dedupeOf: video => video?.videoId,
+}
+
 export const COLLECTION_NAMES = ['settings', 'profiles', 'playlists', 'history', 'searchHistory']
 
 /**
@@ -166,8 +176,10 @@ export function createFreeTubeCollections({ db, onApplied, enabled }) {
       // Profiles have no modification time: name/colours follow the usual
       // winner, while subscriptions are merged channel by channel.
       mergeItem: (base, local, remote, { firstSync }) => mergeRecords(base, local, remote, firstSync ? 'remote' : 'local', {
-        subscriptions: keyedListMerger({ keyOf: channel => channel?.id }),
+        subscriptions: keyedListMerger(SUBSCRIPTIONS),
       }),
+
+      memberLists: [{ field: 'subscriptions', ...SUBSCRIPTIONS }],
 
       isValidItem: (item, key) => isPlainObject(item) && item._id === key && typeof item.name === 'string' && Array.isArray(item.subscriptions) &&
         item.subscriptions.every(channel => isPlainObject(channel) && typeof channel.id === 'string'),
@@ -196,15 +208,13 @@ export function createFreeTubeCollections({ db, onApplied, enabled }) {
       // lastUpdatedAt = now, which would otherwise beat the existing, edited ones.
       // Videos are merged either way, so none are lost.
       mergeItem: (base, local, remote, { firstSync }) => mergeRecords(base, local, remote, firstSync ? 'remote' : winnerByTimestamp(local, remote, 'lastUpdatedAt', false), {
-        videos: keyedListMerger({
-          keyOf: video => video?.playlistItemId ?? video?.videoId,
-          // The same video added on both devices before they synced: keep one copy
-          dedupeOf: video => video?.videoId,
-        }),
+        videos: keyedListMerger(PLAYLIST_VIDEOS),
         lastUpdatedAt: maxFieldMerger,
         lastPlayedAt: maxFieldMerger,
         createdAt: minFieldMerger,
       }),
+
+      memberLists: [{ field: 'videos', ...PLAYLIST_VIDEOS }],
 
       isValidItem: (item, key) => isPlainObject(item) && item._id === key && typeof item.playlistName === 'string' && Array.isArray(item.videos) &&
         item.videos.every(video => isPlainObject(video) && typeof video.videoId === 'string'),

@@ -712,6 +712,35 @@ Settings:
       Connected, Encrypted Data: Connected. The remote folder has encrypted FreeTube data; enter the same passphrase as on your other computer.
       Connected, Other App: 'Connected, but the remote folder belongs to another app ({app}). Choose a different folder.'
       Failed: 'Connection failed: {error}'
+    Restore:
+      Restore a Backup: Restore a Backup
+      Description: This computer keeps backups of the synced data for 14 days. A restore also changes the data on the server and on your other devices the next time they sync.
+      No Backups Yet: No backups yet. The first one is made during a sync.
+      Turn On Sync: Turn on cloud sync to restore a backup.
+      Backup: Backup
+      Reasons:
+        Daily: '{time} (daily)'
+        First Sync: '{time} (before the first sync)'
+        Before Removal: '{time} (before big removal)'
+        Before Restore: '{time} (before a restore)'
+      Mode: Restore Mode
+      Modes:
+        Missing: Bring back what's missing
+        Exact: Return exactly to this backup
+      Mode Hints:
+        Missing: Adds what is in the backup but no longer here. Everything else stays as it is.
+        Exact: Also undoes changes made since the backup, and removes everything added since.
+      Changes: '{name}: {added} added, {changed} changed, {removed} removed'
+      Video Changes: '{name}: {added} added, {changed} changed, {removed} removed (videos: {membersAdded} added, {membersRemoved} removed)'
+      Subscription Changes: '{name}: {added} added, {changed} changed, {removed} removed (subscriptions: {membersAdded} added, {membersRemoved} removed)'
+      Nothing to Restore: Everything in this backup is already here.
+      Preview Failed: 'Could not read the backup: {error}'
+      Restore: Restore
+      Confirm: Restore this backup on all synced devices?
+      Yes, Restore: Yes, Restore
+      Restoring: Restoring…
+      Restored: Backup restored. Your other devices will follow with their next sync.
+      Failed: 'Restore failed: {error}'
   Proxy Settings:
     Proxy Settings: Proxy
     Proxy Warning: FreeTube doesn't have a built-in proxy but can connect to an external proxy, such as one running on your machine like Tor or an external proxy such-as a SOCKS5 proxy provided by some VPNs. If enabled, make sure your proxy/Tor is configured properly, or FreeTube won't be able to fetch any data.

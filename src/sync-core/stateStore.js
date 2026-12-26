@@ -2,10 +2,17 @@
 // device and the server agreed on at the end of the last successful sync.
 // The three-way merge needs it to tell "deleted here" apart from "added there".
 
-import { mkdir, readFile, rename, rm, writeFile } from 'fs/promises'
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'fs/promises'
 import { join } from 'path'
 
 const META_FILE = 'meta.json'
+
+/**
+ * @typedef {object} Base
+ * @property {Record<string, any>} items
+ * @property {number} savedAt when this device and the server agreed on the items
+ * @property {string | null} restoreId the last restore of this collection that the items include
+ */
 
 export class FileStateStore {
   /**
@@ -60,7 +67,7 @@ export class FileStateStore {
   /**
    * @param {string} datasetId
    * @param {string} name
-   * @returns {Promise<Record<string, any> | undefined>}
+   * @returns {Promise<Base | undefined>}
    */
   async loadBase(datasetId, name) {
     const meta = await this.readJson(META_FILE)
@@ -73,15 +80,25 @@ export class FileStateStore {
       return undefined
     }
 
-    return stored.items
+    let savedAt = stored.savedAt
+    if (typeof savedAt !== 'number') {
+      // Saved by a version that didn't record the time
+      savedAt = (await stat(join(this.directory, FileStateStore.collectionFile(name)))).mtimeMs
+    }
+
+    return {
+      items: stored.items,
+      savedAt,
+      restoreId: typeof stored.restoreId === 'string' ? stored.restoreId : null,
+    }
   }
 
   /**
    * @param {string} datasetId
    * @param {string} name
-   * @param {Record<string, any>} items
+   * @param {Base} base
    */
-  async saveBase(datasetId, name, items) {
+  async saveBase(datasetId, name, { items, savedAt, restoreId }) {
     const meta = await this.readJson(META_FILE)
     if (meta?.datasetId !== datasetId) {
       // Different dataset (e.g. the server folder was recreated): old bases are meaningless
@@ -89,7 +106,7 @@ export class FileStateStore {
       await this.writeJson(META_FILE, { datasetId })
     }
 
-    await this.writeJson(FileStateStore.collectionFile(name), { datasetId, items })
+    await this.writeJson(FileStateStore.collectionFile(name), { datasetId, savedAt, restoreId, items })
   }
 
   async clear() {

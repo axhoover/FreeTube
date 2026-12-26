@@ -145,6 +145,11 @@
       >
         {{ status.lastError }}
       </p>
+      <CloudSyncRestore
+        :enabled="enabled"
+        :running="status.running"
+        :collection-labels="collectionLabels"
+      />
     </template>
   </FtSettingsSection>
 </template>
@@ -158,8 +163,10 @@ import FtToggleSwitch from '../FtToggleSwitch/FtToggleSwitch.vue'
 import FtButton from '../FtButton/FtButton.vue'
 import FtInput from '../FtInput/FtInput.vue'
 import FtFlexBox from '../ft-flex-box/ft-flex-box.vue'
+import CloudSyncRestore from './CloudSyncRestore.vue'
 
 import { showToast } from '../../helpers/utils'
+import { errorMessage } from './errorMessage'
 
 const { locale, t } = useI18n()
 
@@ -191,15 +198,6 @@ const form = reactive({
   deviceName: '',
   collections: {},
 })
-
-/**
- * Errors from the main process arrive wrapped as
- * "Error invoking remote method '<channel>': <message>"
- * @param {unknown} error
- */
-function errorMessage(error) {
-  return String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
-}
 
 const status = reactive({
   running: false,
