@@ -40,6 +40,16 @@ const HTTP_IN_HEX = 0x68747470
 
 const USE_OVERFLOW_MENU_WIDTH_THRESHOLD = 634
 
+// YouTube's value for videos, see `getPlayerConfig`
+const VOD_REBUFFERING_GOAL_SECONDS = 0.02
+
+// Live streams can only be buffered up to the live edge, so after a stall
+// we wait for roughly one segment before resuming playback.
+// Otherwise playback resumes as soon as a few milliseconds are buffered and stalls again
+// every time the next segment arrives late.
+const MIN_LIVE_REBUFFERING_GOAL_SECONDS = 2
+const MAX_LIVE_REBUFFERING_GOAL_SECONDS = 6
+
 const RequestType = shaka.net.NetworkingEngine.RequestType
 const AdvancedRequestType = shaka.net.NetworkingEngine.AdvancedRequestType
 const TrackLabelFormat = shaka.ui.Overlay.TrackLabelFormat
@@ -633,7 +643,8 @@ export default defineComponent({
         // so we might as well use them
         streaming: {
           bufferingGoal: 180,
-          rebufferingGoal: 0.02,
+          // Overridden for live streams in `applyLiveBufferingConfig`
+          rebufferingGoal: VOD_REBUFFERING_GOAL_SECONDS,
           bufferBehind: 300
         },
         manifest: {
@@ -2986,6 +2997,26 @@ export default defineComponent({
     }
 
     /**
+     * Sets the rebuffering goal for the currently loaded stream.
+     * Needs to run after every load, as `getPlayerConfig` always uses the value for videos.
+     */
+    function applyLiveBufferingConfig() {
+      let rebufferingGoal = VOD_REBUFFERING_GOAL_SECONDS
+
+      if (isLive.value) {
+        const maxSegmentDuration = player.getManifest()?.presentationTimeline.getMaxSegmentDuration()
+
+        rebufferingGoal = Number.isFinite(maxSegmentDuration)
+          ? Math.min(Math.max(maxSegmentDuration, MIN_LIVE_REBUFFERING_GOAL_SECONDS), MAX_LIVE_REBUFFERING_GOAL_SECONDS)
+          : MIN_LIVE_REBUFFERING_GOAL_SECONDS
+      }
+
+      if (player.getConfiguration().streaming.rebufferingGoal !== rebufferingGoal) {
+        player.configure('streaming.rebufferingGoal', rebufferingGoal)
+      }
+    }
+
+    /**
      * Adds the captions and thumbnail tracks, also restores the previously selected captions track,
      * if this was triggered by a format change and the user had the captions enabled.
      */
@@ -2995,6 +3026,7 @@ export default defineComponent({
 
       // ideally we would set this in the `streaming` event handler, but for HLS this is only set to true after the loaded event fires.
       isLive.value = player.isLive()
+      applyLiveBufferingConfig()
       // getAudioTracks() returns an empty array when no variant is active, so we can't do this in the `streaming` event
       hasMultipleAudioTracks.value = deduplicateAudioTracks(player.getAudioTracks()).size > 1
 
